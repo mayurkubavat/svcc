@@ -17,12 +17,19 @@
 
 #include "sv/base/error.hpp"
 #include "sv/ir_rtl/netlist.hpp"
+#include "sv/syntax/ast.hpp"
 
 namespace svcc::sc {
 
 struct EmitSystemCOptions {
   bool include_systemc_header = true;
   bool emit_svcc_metadata = true;  ///< Embed deterministic port/state comments for read-back.
+};
+
+struct EmitUvmOptions {
+  bool include_uvm_headers = true;
+  bool emit_crave = true;  ///< Map `rand`/`randc` + `constraint` to Accellera CRAVE.
+  bool emit_fc4sc = true;  ///< Map `covergroup`/`coverpoint`/`cross` to FC4SC.
 };
 
 /// Emits a deterministic, compilable IEEE 1666-2023 SystemC `SC_MODULE` header
@@ -36,5 +43,10 @@ struct EmitSystemCOptions {
 
 /// Emits deterministic IEEE 1800-2023 SystemVerilog RTL from a verified `sv::ir_rtl::Netlist`.
 [[nodiscard]] sv::Result<std::string> EmitSystemVerilog(const sv::ir_rtl::Netlist& nl);
+
+/// Emits a deterministic UVM-SystemC + CRAVE + FC4SC C++ testbench header from a parsed
+/// SystemVerilog `CompilationUnit` (classes, `rand`/`randc`, `constraint`, `covergroup`, RAL).
+[[nodiscard]] sv::Result<std::string> EmitUvmTestbench(const sv::syntax::CompilationUnit& unit,
+                                                       const EmitUvmOptions& options = {});
 
 }  // namespace svcc::sc

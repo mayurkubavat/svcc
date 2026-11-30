@@ -24,6 +24,7 @@ void PrintUsage() {
       "svcc-cpp — Pure-C++23 SV <-> SystemC compiler & Z3 equivalence prover over svlang/c++\n"
       "Usage:\n"
       "  svcc-cpp sv2sc     <file.sv>  [-o out.hpp] [--top M] [-G K=V]\n"
+      "  svcc-cpp sv2uvm    <file.sv>  [-o out.hpp]\n"
       "  svcc-cpp sc2sv     <file.hpp> [-o out.sv]\n"
       "  svcc-cpp rtl-prove <file.sv>  [--bmc K] [--top M] [-G K=V]\n"
       "  svcc-cpp equiv     <a.sv> <b.sv> [--bmc K] [--top M]\n",
@@ -122,6 +123,54 @@ int main(int argc, char** argv) {
       return 1;
     }
     return WriteOutput(out_path, *sc) ? 0 : 1;
+  }
+
+  if (cmd == "sv2uvm") {
+    if (files.size() != 1) {
+      std::fputs("svcc-cpp sv2uvm: expected exactly one .sv file\n", stderr);
+      return 2;
+    }
+    sv::DiagnosticBag diags;
+    sv::syntax::SourceManager sources;
+    const uint32_t uvm_preamble_fid = sources.AddBuffer(
+        "<uvm_macros_builtin.svh>",
+        "`define uvm_object_utils(T)\n"
+        "`define uvm_component_utils(T)\n"
+        "`define uvm_object_utils_begin(T)\n"
+        "`define uvm_object_utils_end\n"
+        "`define uvm_component_utils_begin(T)\n"
+        "`define uvm_component_utils_end\n"
+        "`define uvm_field_int(A, F)\n"
+        "`define uvm_field_enum(T, A, F)\n"
+        "`define uvm_field_object(A, F)\n"
+        "`define uvm_field_string(A, F)\n"
+        "`define uvm_info(ID, MSG, VERB)\n"
+        "`define uvm_error(ID, MSG)\n");
+    auto fid = sources.LoadFile(files[0]);
+    if (!fid.has_value()) {
+      std::fprintf(stderr, "%s\n", fid.error().Format().c_str());
+      return 1;
+    }
+    sv::syntax::PreprocessOptions pp_opts;
+    pp_opts.diagnostics = &diags;
+    sv::syntax::Preprocessor pp(sources, pp_opts);
+    auto toks = pp.PreprocessFiles({uvm_preamble_fid, *fid});
+    if (!toks.has_value()) {
+      std::fprintf(stderr, "%s\n", toks.error().Format().c_str());
+      return 1;
+    }
+    const sv::syntax::FeatureFlags feats{.enable_crv = true, .enable_coverage = true};
+    auto unit = sv::syntax::ParseTokens(*toks, feats, &sources, &diags);
+    if (!unit.has_value()) {
+      std::fprintf(stderr, "%s\n", unit.error().Format().c_str());
+      return 1;
+    }
+    auto hdr = svcc::sc::EmitUvmTestbench(*unit);
+    if (!hdr.has_value()) {
+      std::fprintf(stderr, "%s\n", hdr.error().Format().c_str());
+      return 1;
+    }
+    return WriteOutput(out_path, *hdr) ? 0 : 1;
   }
 
   if (cmd == "sc2sv") {

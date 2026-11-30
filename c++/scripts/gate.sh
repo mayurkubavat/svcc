@@ -24,11 +24,17 @@ ctest --test-dir "${ROOT}/build/installed-release" --output-on-failure
 echo "==> [3/4] Building & testing svcc/c++ ASan + UBSan preset"
 (cd "${ROOT}" && cmake --preset asan-ubsan && cmake --build --preset asan-ubsan -j && ctest --preset asan-ubsan --output-on-failure)
 
-echo "==> [4/4] Running svcc-cpp rtl-prove across testdata/rtl corpus"
+echo "==> [4/4] Running svcc-cpp rtl-prove across ALL 24 testdata/rtl corpus designs + sv2uvm checks"
 SVCC_BIN="${ROOT}/build/installed-release/apps/svcc_cpp/svcc-cpp"
 PROVED=0
-for f in array_elems.sv array_ports.sv blocking_comb.sv case_inside.sv case_mux.sv clock_gating.sv comb_ops.sv edges_misc.sv ff_counter.sv ff_sync.sv fsm_enum.sv funcs.sv hier_param.sv misc_expr.sv regfile.sv selects.sv shift_reg.sv signed_arith.sv structs.sv verilator_guard.sv wide.sv; do
-  "${SVCC_BIN}" rtl-prove "${SVCC_ROOT}/testdata/rtl/${f}"
+TOTAL=0
+for f in "${SVCC_ROOT}"/testdata/rtl/*.sv; do
+  TOTAL=$((TOTAL + 1))
+  "${SVCC_BIN}" rtl-prove "${f}"
   PROVED=$((PROVED + 1))
 done
-echo "svcc/c++ gate: ALL 4 CHECKS PASSED (${PROVED}/24 corpus designs formally proved by Z3)"
+for u in apb_timer_item.sv axi4_burst_env.sv uart_ral_sva.sv; do
+  "${SVCC_BIN}" sv2uvm "${SVCC_ROOT}/testdata/sv/${u}" >/dev/null
+  echo "  sv2uvm ${u}: OK"
+done
+echo "svcc/c++ gate: ALL 4 CHECKS PASSED (${PROVED}/${TOTAL} corpus designs formally proved by Z3 + 3/3 UVM/CRAVE/FC4SC)"

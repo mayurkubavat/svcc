@@ -163,12 +163,69 @@ endmodule
   }
 }
 
+void TestUvmCraveFc4scEmission() {
+  const std::string sv_src = R"(
+typedef enum bit [1:0] {
+  AXI_FIXED = 2'd0,
+  AXI_INCR  = 2'd1,
+  AXI_WRAP  = 2'd2
+} axi_burst_e;
+
+class apb_item extends uvm_sequence_item;
+  rand bit [31:0] paddr;
+  randc bit [2:0] id;
+  rand bit        pwrite;
+
+  constraint c_apb {
+    (paddr & 32'h3) == 32'h0;
+    paddr inside {[32'h4000_0000 : 32'h4000_0FFF]};
+    soft pwrite == 1'b1;
+  }
+
+  covergroup cg_apb;
+    cp_dir: coverpoint pwrite {
+      bins rd = {0};
+      bins wr = {1};
+    }
+    cp_id: coverpoint id {
+      bins low = {[0:3]};
+    }
+    cx_dir_id: cross cp_dir, cp_id;
+  endgroup
+endclass
+)";
+  sv::syntax::SourceManager sm;
+  const uint32_t fid = sm.AddBuffer("uvm_test.sv", sv_src);
+  sv::DiagnosticBag diags;
+  sv::syntax::PreprocessOptions pp_opts;
+  pp_opts.diagnostics = &diags;
+  sv::syntax::Preprocessor pp(sm, pp_opts);
+  auto toks = pp.PreprocessFiles({fid});
+  SVCC_CHECK(toks.has_value());
+  if (!toks.has_value()) return;
+  const sv::syntax::FeatureFlags feats{.enable_crv = true, .enable_coverage = true};
+  auto unit = sv::syntax::ParseTokens(*toks, feats, &sm, &diags);
+  SVCC_CHECK(unit.has_value());
+  if (!unit.has_value()) return;
+  auto hdr = svcc::sc::EmitUvmTestbench(*unit);
+  SVCC_CHECK(hdr.has_value());
+  if (!hdr.has_value()) return;
+  SVCC_CHECK(hdr->find("enum class axi_burst_e") != std::string::npos);
+  SVCC_CHECK(hdr->find("class apb_item : public uvm::uvm_sequence_item, public crave::rand_obj") !=
+             std::string::npos);
+  SVCC_CHECK(hdr->find("crave::randv<uint32_t> paddr") != std::string::npos);
+  SVCC_CHECK(hdr->find("crave::soft_constraint") != std::string::npos);
+  SVCC_CHECK(hdr->find("class cg_apb : public fc4sc::covergroup") != std::string::npos);
+  SVCC_CHECK(hdr->find("fc4sc::cross<uint64_t> cx_dir_id") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
   TestCombRoundTripAndZ3Equiv();
   TestSeqCounterInductiveProof();
   TestBugInjectionCatchesCounterexample();
+  TestUvmCraveFc4scEmission();
   if (g_failures != 0) {
     std::fprintf(stderr, "svcc_cpp_test: %d failure(s)\n", g_failures);
     return 1;
