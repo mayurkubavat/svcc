@@ -37,6 +37,10 @@ svcc rtl-cosim testdata/rtl/fsm_enum.sv --top fsm_enum --steps 5000
 
 # Prove an untimed C++ golden function equal to pipelined RTL, 2 cycles later
 svcc prove-sec testdata/sc/alu_golden_c2rtl.hpp testdata/sv/alu_pipe_rtl.sv --latency 2
+
+# Lower IEEE 1801 UPF power intent onto SystemC/SV RTL and prove 2-copy low-power miters
+svcc sc2sv testdata/upf/apb_subsys.hpp --upf testdata/upf/apb_subsys.upf -o apb_subsys_lp.sv
+svcc prove-upf testdata/upf/apb_subsys.hpp --upf testdata/upf/apb_subsys.upf
 ```
 
 From Python:
@@ -123,6 +127,13 @@ Reading the Generated C++," arXiv:2611.31674, 2026.
 [arXiv:2611.31674](https://arxiv.org/abs/2611.31674),
 DOI [10.48550/arXiv.2611.31674](https://doi.org/10.48550/arXiv.2611.31674).
 Source in `paper/rtl-tv/`.
+
+The IEEE 1801 UPF lowering (`--upf`) and two-copy low-power equivalence miter (`prove-upf`)
+are described in:
+
+M. Kubavat, "Power-Aware Simulation and Formal Equivalence for Unmodified SystemC and
+SystemVerilog RTL," arXiv:2611.36723, 2026.
+[arXiv:2611.36723](https://arxiv.org/abs/2611.36723).
 
 ## Support
 
