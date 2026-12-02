@@ -607,6 +607,34 @@ pub fn run_cosim(sv_path: &str, opts: &CosimOptions) -> Result<CosimReport, Svcc
     }
 }
 
+struct TempWorkDir(Option<PathBuf>);
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+}
+
+fn allocate_work_dir(opts: &CosimOptions, top_def: &str) -> (PathBuf, TempWorkDir) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    match &opts.work_dir {
+        Some(d) => (d.clone(), TempWorkDir(None)),
+        None => {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "svcc-cosim-{}-{}-{seq}",
+                top_def,
+                std::process::id()
+            ));
+            let keep = std::env::var_os("SVCC_KEEP_WORKDIR").is_some();
+            (dir.clone(), TempWorkDir((!keep).then_some(dir)))
+        }
+    }
+}
+
 fn run_cosim_with(
     sv_path: &str,
     opts: &CosimOptions,
@@ -646,19 +674,15 @@ fn run_cosim_with(
     };
     let top = design.module(&top_name).expect("top module");
 
-    let work = match &opts.work_dir {
-        Some(d) => d.clone(),
-        None => std::env::temp_dir().join(format!(
-            "svcc-cosim-{}-{}",
-            top.definition,
-            std::process::id()
-        )),
-    };
-    std::fs::create_dir_all(&work)
-        .map_err(|e| SvccError::new("io", format!("cannot create {}: {e}", work.display())))?;
-    let work = work
+    let (raw_work, mut _cleanup_guard) = allocate_work_dir(opts, &top.definition);
+    std::fs::create_dir_all(&raw_work)
+        .map_err(|e| SvccError::new("io", format!("cannot create {}: {e}", raw_work.display())))?;
+    let work = raw_work
         .canonicalize()
         .map_err(|e| SvccError::new("io", e.to_string()))?;
+    if _cleanup_guard.0.is_some() {
+        _cleanup_guard.0 = Some(work.clone());
+    }
     let write = |name: &str, text: &str| {
         std::fs::write(work.join(name), text)
             .map_err(|e| SvccError::new("io", format!("cannot write {name}: {e}")))
@@ -744,9 +768,17 @@ fn run_cosim_with(
         } else {
             errors.join("\n")
         };
+        let dir_note = if _cleanup_guard.0.is_some() {
+            format!(
+                "{} (cleaned up; pass --keep <dir> or set SVCC_KEEP_WORKDIR=1 to retain)",
+                work.display()
+            )
+        } else {
+            work.display().to_string()
+        };
         return Err(SvccError::new(
             STAGE,
-            format!("build failed in {}:\n{}", work.display(), shown),
+            format!("build failed in {dir_note}:\n{shown}"),
         ));
     }
     let run = Command::new(obj.join("cosim"))
@@ -768,13 +800,19 @@ fn run_cosim_with(
         } else {
             mism.join("\n")
         };
+        let dir_note = if _cleanup_guard.0.is_some() {
+            format!(
+                "{} (cleaned up; pass --keep <dir> or set SVCC_KEEP_WORKDIR=1 to retain)",
+                work.display()
+            )
+        } else {
+            work.display().to_string()
+        };
         return Err(SvccError::new(
             STAGE,
             format!(
-                "'{}' differs from Verilator (work dir {}):\n{}",
-                top.definition,
-                work.display(),
-                detail
+                "'{}' differs from Verilator (work dir {dir_note}):\n{detail}",
+                top.definition
             ),
         ));
     }
@@ -794,10 +832,53 @@ fn run_cosim_with(
         steps: opts.steps,
         comparisons,
         outputs: top.ports.iter().filter(|p| p.dir == Dir::Out).count(),
-        work_dir: work.clone(),
+        work_dir: work,
     };
-    if opts.work_dir.is_none() {
-        let _ = std::fs::remove_dir_all(&work);
-    }
     Ok(report)
+}
+
+#[cfg(test)]
+mod temp_dir_tests {
+    use super::*;
+
+    fn test_opts(work_dir: Option<PathBuf>) -> CosimOptions {
+        CosimOptions {
+            design_args: Vec::new(),
+            top: None,
+            steps: 10,
+            seed: 1,
+            work_dir,
+            header: None,
+        }
+    }
+
+    #[test]
+    fn temp_work_dir_cleaned_up_on_drop_and_early_err() {
+        let opts = test_opts(None);
+        let (path, guard) = allocate_work_dir(&opts, "unit_drop_test");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("dummy.txt"), "x").unwrap();
+        assert!(path.exists());
+        drop(guard);
+        assert!(
+            !path.exists(),
+            "temporary cosim work dir {} was not cleaned up on drop",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn explicit_work_dir_is_preserved_on_drop() {
+        let dir =
+            std::env::temp_dir().join(format!("svcc-cosim-explicit-keep-{}", std::process::id()));
+        let opts = test_opts(Some(dir.clone()));
+        let (path, guard) = allocate_work_dir(&opts, "unit_keep_test");
+        std::fs::create_dir_all(&path).unwrap();
+        drop(guard);
+        assert!(
+            path.exists(),
+            "explicit --keep work dir should be preserved"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
