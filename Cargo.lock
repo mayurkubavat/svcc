@@ -115,9 +115,9 @@ dependencies = [
 
 [[package]]
 name = "sv-aiger"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4127a1299133cd4f827236b66dd1fc798b827cd2b8c27609aad780c36a8b96cc"
+checksum = "f2be6e2724781d138a0baf8c89d1ca77976a978e2f77c74dfd1155e36b7deb1f"
 dependencies = [
  "sv-btor2",
  "sv-netlist",
@@ -125,15 +125,15 @@ dependencies = [
 
 [[package]]
 name = "sv-bigint"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42bac9d812a47f2b1b876ca23800fe5ed0d504d2179fb8448ddc00bf89539438"
+checksum = "23367f0686650dcf71054787d87dee91147c0a7435bd5732cae28e489f558b49"
 
 [[package]]
 name = "sv-btor2"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82329ebc356c10e2f848b8101d49650ee50b17035b6a04607075731183600559"
+checksum = "bf6f7b3cd51e5083942077b47201024ff43099750fa0e87d3fa03c168aef55e9"
 dependencies = [
  "sv-netlist",
  "sv-semantic",
@@ -141,9 +141,9 @@ dependencies = [
 
 [[package]]
 name = "sv-checks"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50e1f8b31512d49bbcb58dabc33318f2ffc4add163326f0bfc7cb4f53d6c6581"
+checksum = "52b418455525aab23273dd6b75814492c7beaced6f5fb5d89922b075739b7363"
 dependencies = [
  "sv-fxhash",
  "sv-scopes",
@@ -152,9 +152,9 @@ dependencies = [
 
 [[package]]
 name = "sv-expr"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fda587ef61a942d399bdce4afb16dc21331d9fe5b0bb1e7bad75d29a00cda3"
+checksum = "8be65c292c00395fa144bfc504127007be62cf3d0a816f747b3ae92ccef92fa8"
 dependencies = [
  "sv-bigint",
  "sv-fxhash",
@@ -164,15 +164,15 @@ dependencies = [
 
 [[package]]
 name = "sv-fxhash"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf58c9fdc1befb28141dfde8f5623f958915cd2337c2aa80d54e87fb6dc891ca"
+checksum = "86fb35e4a18b06f6f0b9c95075052f629694545b9bad5ca45518030fe7d50964"
 
 [[package]]
 name = "sv-ir"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d69c579bb91d25c47d80b11a6d95d57cc1d945f626dd6bc08b02fa8bb3a71974"
+checksum = "9ed2a142f7b5353749d6052bd94aa69745158bad906416876c59259798006c91"
 dependencies = [
  "sv-bigint",
  "sv-fxhash",
@@ -181,15 +181,15 @@ dependencies = [
 
 [[package]]
 name = "sv-lexer"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae918c566a45618319dc4d11ed66d09af81061202d8866a6421112c47922c9c"
+checksum = "47abdafbab53f4ff7ea3b593f3b61b6884996d15b47b60e5746c50c1d1a14afe"
 
 [[package]]
 name = "sv-netlist"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9725def2d74d7c88629f34ed09ff3f81242151c900b8db906cf7f2d32edecd72"
+checksum = "4d1a45e5a5bc5c18be53f2122ac4ea4b097a1803da6f6d079ae5b7b924157b18"
 dependencies = [
  "sv-semantic",
  "sv-syntax",
@@ -197,18 +197,18 @@ dependencies = [
 
 [[package]]
 name = "sv-preprocessor"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c9ecd2380e4dd0499e9ced18800098e6a2d97b9fa31bc697472e9e745a01f35"
+checksum = "5da9b810afd584dfbc018244bca4c12dc09954df910b20ac10fbd01f38ccec44"
 dependencies = [
  "sv-lexer",
 ]
 
 [[package]]
 name = "sv-scopes"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a812df9b262c2b52d89005b2bd006c712f629d679f2523c26eb68a0eca340395"
+checksum = "bff12c96916cdc58ddaeca02cd734f3dac184350ed8cd46740f90367f3e13989"
 dependencies = [
  "sv-fxhash",
  "sv-syntax",
@@ -216,9 +216,9 @@ dependencies = [
 
 [[package]]
 name = "sv-semantic"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "647575891ee60ebeebefb025b8bd419359ab20c8cd6be9120fe145fa52b44229"
+checksum = "e93a2dbb7d1bff947be8eb830dbf1c0ad1e76546e9ffb09661035c0bc0bbca2c"
 dependencies = [
  "sv-bigint",
  "sv-checks",
@@ -233,15 +233,15 @@ dependencies = [
 
 [[package]]
 name = "sv-source"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6483733b8eaf8f1131b65423cc8e9e247c316c3770edca92d6aa3c18f71ad91f"
+checksum = "8a907204ed55c30d03a3526e6f06ca2d96c77dffd58384c89cf97ab64741bde6"
 
 [[package]]
 name = "sv-sva"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16e33f53731554fce08dbf077ab8dd210b40424bd23799d763b1d44ee4c6fdf5"
+checksum = "af9562022bba7da3a34471d31f53b03cc956838a92fd7c39e4f4e35ff1ce46a4"
 dependencies = [
  "sv-expr",
  "sv-fxhash",
@@ -251,9 +251,9 @@ dependencies = [
 
 [[package]]
 name = "sv-syntax"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad870719aa1cb668b4e2357c18881d98d155e40eea7d6923cc96771b5a4608f3"
+checksum = "845f8b05cab9d6b90613a2b0eb2ae488888cbd45e4a00d2940145591123551a7"
 dependencies = [
  "sv-lexer",
  "sv-preprocessor",
@@ -261,9 +261,9 @@ dependencies = [
 
 [[package]]
 name = "sv-yosys"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53e8135bb467f9731a4d7d3017cac8b5739a3c67772d944a31c596ebe49af5a1"
+checksum = "9c5d51b61764f90fe5307e96273306b64ac4962da920034a2e1ccd37a07a6de6"
 dependencies = [
  "sv-netlist",
  "sv-semantic",
@@ -351,9 +351,9 @@ dependencies = [
 
 [[package]]
 name = "svlang"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56339f0354ef0eb0d2e776b3b7959fd43561487f55938858d12a79a1182bf605"
+checksum = "dfc386dc017f4d604d737806ec2a71c35b1cfee6a12e7d5ff19ff7d4758e819d"
 dependencies = [
  "sv-aiger",
  "sv-btor2",
@@ -368,9 +368,9 @@ dependencies = [
 
 [[package]]
 name = "svlang-lint"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3956b93d9e2001780d1f9fa4ecd497316d5b32698e2fa386cd4392eeee950e95"
+checksum = "5ff46c469b8408fa6bdc7b5202bf0ec3003d1984e20f7a13610af44fad97c18e"
 dependencies = [
  "regex",
  "svlang",
@@ -379,9 +379,9 @@ dependencies = [
 
 [[package]]
 name = "svlang-model"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5d0cb20b5019aa0bac330d3420bb620e0e563597ff3e315f365fea1f9dd0470"
+checksum = "1459598b5332d5abd5bc84804dadca93825886636d3b691f04e347236356e1d2"
 dependencies = [
  "svlang",
 ]
