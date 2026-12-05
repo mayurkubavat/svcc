@@ -91,11 +91,17 @@ fn run_cli() -> Result<(), SvccError> {
             )
         }
         "rtl2sc" => {
-            let (design_args, own) = split_design_args(&args[1..], &["-o", "--top", "--upf"]);
+            let verilator_bridge = args[1..].iter().any(|a| a == "--verilator-bridge");
+            let filtered: Vec<String> = args[1..]
+                .iter()
+                .filter(|a| *a != "--verilator-bridge")
+                .cloned()
+                .collect();
+            let (design_args, own) = split_design_args(&filtered, &["-o", "--top", "--upf"]);
             let input = design_args.first().ok_or_else(|| {
                 SvccError::new(
                     "cli",
-                    "usage: svcc rtl2sc <in.sv> [more.sv ...] [-f <list>] [+incdir+<dir>] [+define+<d>] [-G <p>=<v>] [--top <module>] [--upf <intent.upf>] [-o <out.hpp>]",
+                    "usage: svcc rtl2sc <in.sv> [more.sv ...] [-f <list>] [+incdir+<dir>] [+define+<d>] [-G <p>=<v>] [--top <module>] [--upf <intent.upf>] [--verilator-bridge] [-o <out.hpp>]",
                 )
             })?;
             let top = parse_opt_flag(&own, "--top");
@@ -104,7 +110,7 @@ fn run_cli() -> Result<(), SvccError> {
                     .map_err(|e| SvccError::new("io", format!("cannot read {input}: {e}")))?;
                 svcc::upf::emit_upf_sc_file(input, &src, Path::new(&upf_p), top)?
             } else {
-                let (code, design) = if design_args.len() == 1 {
+                let (mut code, design) = if design_args.len() == 1 {
                     let src = fs::read_to_string(input)
                         .map_err(|e| SvccError::new("io", format!("cannot read {input}: {e}")))?;
                     let tops: Vec<String> = top.into_iter().collect();
@@ -117,6 +123,9 @@ fn run_cli() -> Result<(), SvccError> {
                     }
                     svcc::sv_rtl_args_to_sc(&a)?
                 };
+                if verilator_bridge {
+                    code.push_str(&svcc_emit_sc::hdl_emit::emit_verilator_bridge(&design));
+                }
                 for n in &design.notes {
                     eprintln!("note: {n}");
                 }
@@ -371,6 +380,7 @@ fn run_cli() -> Result<(), SvccError> {
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(0),
                 bound: parse_opt_flag(&args[1..], "--bound").and_then(|s| s.parse().ok()),
+                timeout_ms: parse_timeout_ms(&args[1..]),
                 ..Default::default()
             };
             let mut it = args[1..].iter();
@@ -395,11 +405,14 @@ fn run_cli() -> Result<(), SvccError> {
                 .filter(|a| *a != "--json" && *a != "--accept-bounded")
                 .cloned()
                 .collect();
-            let (design_args, own) = split_design_args(&rest, &["--top", "--header", "--bound"]);
+            let (design_args, own) = split_design_args(
+                &rest,
+                &["--top", "--header", "--bound", "--timeout", "--timeout-ms"],
+            );
             let input = design_args.first().ok_or_else(|| {
                 SvccError::new(
                     "cli",
-                    "usage: svcc rtl-prove <in.sv> [more.sv ...] [-f <list>] [+incdir+<dir>] [+define+<d>] [-G <p>=<v>] [--top <module>] [--header <generated.hpp>] [--bound K] [--accept-bounded] [--json]",
+                    "usage: svcc rtl-prove <in.sv> [more.sv ...] [-f <list>] [+incdir+<dir>] [+define+<d>] [-G <p>=<v>] [--top <module>] [--header <generated.hpp>] [--bound K] [--timeout S | --timeout-ms MS] [--accept-bounded] [--json]",
                 )
             })?;
             let mut opts = svcc::prove::RtlProveOptions {
@@ -414,6 +427,9 @@ fn run_cli() -> Result<(), SvccError> {
             }
             if let Some(b) = parse_opt_flag(&own, "--bound").and_then(|s| s.parse().ok()) {
                 opts.bound = b;
+            }
+            if let Some(t) = parse_timeout_ms(&own) {
+                opts.timeout_ms = t;
             }
             // One plain source file, or a multi-file design (more files, -f, +incdir+, -G ...).
             let single = design_args.len() == 1;
@@ -433,7 +449,7 @@ fn run_cli() -> Result<(), SvccError> {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&items).unwrap());
                 }
-                return accept_bounded(&args[1..], report_rtl_items(&items));
+                return accept_bounded(&args[1..], report_rtl_items(&items, json));
             }
             let res = if single {
                 svcc::prove::prove_rtl(input, &src, &opts)
@@ -456,7 +472,7 @@ fn run_cli() -> Result<(), SvccError> {
                     other => println!("{}", serde_json::to_string_pretty(other).unwrap()),
                 }
             }
-            accept_bounded(&args[1..], report_rtl_items(&[item]))
+            accept_bounded(&args[1..], report_rtl_items(&[item], json))
         }
         "sv2btor2" => {
             let pos = positional_args(&args[1..]);
@@ -535,6 +551,16 @@ fn print_usage() {
 
 fn parse_opt_flag(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn parse_timeout_ms(args: &[String]) -> Option<u32> {
+    if let Some(ms) = parse_opt_flag(args, "--timeout-ms").and_then(|s| s.parse::<u32>().ok()) {
+        return Some(ms);
+    }
+    if let Some(sec) = parse_opt_flag(args, "--timeout").and_then(|s| s.parse::<u64>().ok()) {
+        return Some(sec.saturating_mul(1000).min(u32::MAX as u64) as u32);
+    }
+    None
 }
 
 /// Splits arguments into design arguments (sources, `-f`, `+incdir+`, `+define+`, `-G`) and
@@ -751,7 +777,7 @@ fn cmd_roundtrip_check(
     // is proved against the source text.
     if !m_sv.module_names.is_empty() {
         let items = svcc::prove::prove_rtl_file(input_path, &src, &Default::default())?;
-        match report_rtl_items(&items) {
+        match report_rtl_items(&items, false) {
             Err(e) if e.stage == NOT_COVERED || e.stage == BOUNDED => {
                 println!("         {}", e.message)
             }
@@ -763,7 +789,7 @@ fn cmd_roundtrip_check(
 }
 
 /// Prints the result of the typed RTL gate for each top module; an unproved one is an error.
-fn report_rtl_items(items: &[svcc::prove::RtlFileItem]) -> Result<(), SvccError> {
+fn report_rtl_items(items: &[svcc::prove::RtlFileItem], quiet: bool) -> Result<(), SvccError> {
     use svcc::prove::RtlFileItem;
     use svcc_equiv::pair::PairVerdict as V;
     let mut not_covered = Vec::new();
@@ -771,19 +797,27 @@ fn report_rtl_items(items: &[svcc::prove::RtlFileItem]) -> Result<(), SvccError>
     for it in items {
         match it {
             RtlFileItem::Skipped { top, reason } => {
-                println!("[----] rtl   '{top}': not compared: {reason}")
+                if !quiet {
+                    println!("[----] rtl   '{top}': not compared: {reason}");
+                }
             }
             RtlFileItem::NotCovered { top, reason } => {
-                println!("[----] rtl   '{top}': NOT COVERED by the proof: {reason}");
+                if !quiet {
+                    println!("[----] rtl   '{top}': NOT COVERED by the proof: {reason}");
+                }
                 not_covered.push(top.clone());
             }
             RtlFileItem::Proved(rep) => {
-                print_pair("lowering     ", &rep.top, &rep.lowering);
+                if !quiet {
+                    print_pair("lowering     ", &rep.top, &rep.lowering);
+                }
                 let bad = matches!(rep.lowering.verdict, V::Mismatch | V::Inconclusive);
                 let mut only_bounded = rep.lowering.verdict == V::BoundedNoDifference;
                 match (&rep.generated_cpp, &rep.cpp_unchecked) {
                     (Some(r), _) => {
-                        print_pair("generated C++", &rep.top, r);
+                        if !quiet {
+                            print_pair("generated C++", &rep.top, r);
+                        }
                         if bad || !rep.cpp_ok() {
                             return Err(SvccError::new(
                                 "rtl-prove",
@@ -799,11 +833,13 @@ fn report_rtl_items(items: &[svcc::prove::RtlFileItem]) -> Result<(), SvccError>
                         }
                     }
                     (None, why) => {
-                        println!(
-                            "[----] generated C++ '{}': NOT COVERED by the proof: {}",
-                            rep.top,
-                            why.as_deref().unwrap_or("not read")
-                        );
+                        if !quiet {
+                            println!(
+                                "[----] generated C++ '{}': NOT COVERED by the proof: {}",
+                                rep.top,
+                                why.as_deref().unwrap_or("not read")
+                            );
+                        }
                         if bad {
                             return Err(SvccError::new(
                                 "rtl-prove",

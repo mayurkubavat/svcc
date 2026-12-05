@@ -360,3 +360,16 @@ Chronological log of verified compiler builds, Z3 equivalence proofs, and latenc
   - `upf_formal_tests_passed`: `5`
 - **Notes**: Zero-svlang IEEE 1801 UPF parser/IR in svcc-ir::upf, Strict Flow A SC_MODULE extensions in svcc-front-sc, structural UPF lowering in svcc-passes::upf_lower, Btor2 2-copy non-interference & universal retention miters in svcc-equiv::upf_miter, and InFormal load_upf/check_lp/prove/proposal_validate sign-off.
 
+## [2026-12-05T22:03:46+00:00] `W1W2-sim-prefalsify-vbridge` — Concrete Btor2 sim pre-falsifier, incremental BMC, pure JSON, and Verilator --sc bridge
+- **Commit**: `1587bc1` (`Darwin-arm64`, `rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew)`)
+- **Command**: `./scripts/check.sh && target/release/svcc rtl-prove --steps 6 --timeout 10 --json <sram_ctrl_d07>`
+- **Measured Metrics**:
+  - `check_sh_stages_passed`: `8`
+  - `rtl_cosim_passed`: `24`
+  - `rtl_prove_failed`: `0`
+  - `rtl_prove_proved`: `45`
+  - `speedup_x`: `659.2`
+  - `sram_ctrl_d07_after_ms`: `170.2`
+  - `sram_ctrl_d07_before_ms`: `112200`
+- **Notes**: Concrete Btor2 pre-falsifier caught sram_ctrl D07 parity drift on trace 4 at step 5 in 170.2 ms (vs 112.2 s monolithic Z3); rtl-prove --json emits pure stdout JSON; rtl2sc --verilator-bridge emits companion <top>_vbridge SC_MODULE.
+

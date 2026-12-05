@@ -915,38 +915,96 @@ pub fn prove_btor2_pair(
     }
 
     let steps = opts.bound.max(1) + opts.latency;
-    let q = build_query(
-        &spec,
-        &imp,
-        outputs,
-        opts,
-        steps,
-        &spec_init,
-        &imp_init,
-        &[],
-        "",
-    )?;
-    let (v, cex, us, bytes) = solve(&q);
-    report.solver_time_us += us;
-    report.smtlib2_bytes = bytes;
-    report.bound_steps = steps;
-    report.verdict = match v {
-        SmtVerdict::EquivalentUnsat => PairVerdict::BoundedNoDifference,
-        SmtVerdict::CounterexampleSat => {
-            if cex.iter().any(|l| l.contains("svcc__ub = #b1")) {
-                notes.push(
-                    "the C++ side executes an operation with undefined behaviour (flag svcc__ub is 1 below)"
-                        .to_string(),
-                );
+
+    // Fast concrete simulation pre-falsifier before invoking Z3 BMC.
+    let sim_t0 = Instant::now();
+    if let Some((hit_step, witness)) =
+        crate::sim_prefalsify::try_prefalsify(&spec, &imp, outputs, opts, steps)
+    {
+        report.solver_time_us += sim_t0.elapsed().as_micros() as u64;
+        report.bound_steps = hit_step;
+        notes.extend(witness);
+        report.notes = notes;
+        report.verdict = PairVerdict::Mismatch;
+        return Ok(report);
+    }
+
+    // Incremental depth-stepping Z3 BMC: check shallow depths first so multi-cycle bugs on
+    // memory-bearing designs refute quickly instead of building one monolithic max-bound query.
+    let mut depths: Vec<u32> = Vec::new();
+    let min_k = (opts.latency + 1).max(1);
+    for &d in &[1u32, 2, 3, 4, 6] {
+        let k = d + opts.latency;
+        if k >= min_k && k < steps && !depths.contains(&k) {
+            depths.push(k);
+        }
+    }
+    depths.push(steps);
+
+    let budget_ms = opts.timeout_ms as u64;
+    let bmc_start = Instant::now();
+    for (idx, &k) in depths.iter().enumerate() {
+        let elapsed_ms = bmc_start.elapsed().as_millis() as u64;
+        if budget_ms > 0 && elapsed_ms >= budget_ms {
+            notes.push(format!(
+                "bounded query timed out after {elapsed_ms} ms before step {k}"
+            ));
+            report.verdict = PairVerdict::Inconclusive;
+            report.notes = notes;
+            return Ok(report);
+        }
+        let rem_ms = budget_ms.saturating_sub(elapsed_ms).max(1);
+        let step_timeout_ms = if idx + 1 == depths.len() {
+            rem_ms.min(u32::MAX as u64) as u32
+        } else {
+            // Cap intermediate shallow steps so they never starve the final full-bound check.
+            rem_ms.min((budget_ms / 2).max(500)).min(u32::MAX as u64) as u32
+        };
+        let mut step_opts = opts.clone();
+        step_opts.timeout_ms = step_timeout_ms;
+        let q = build_query(
+            &spec,
+            &imp,
+            outputs,
+            &step_opts,
+            k,
+            &spec_init,
+            &imp_init,
+            &[],
+            "",
+        )?;
+        let (v, cex, us, bytes) = solve(&q);
+        report.solver_time_us += us;
+        report.smtlib2_bytes = bytes;
+        report.bound_steps = k;
+        match v {
+            SmtVerdict::CounterexampleSat => {
+                if cex.iter().any(|l| l.contains("svcc__ub = #b1")) {
+                    notes.push(
+                        "the C++ side executes an operation with undefined behaviour (flag svcc__ub is 1 below)"
+                            .to_string(),
+                    );
+                }
+                notes.extend(cex);
+                report.verdict = PairVerdict::Mismatch;
+                report.notes = notes;
+                return Ok(report);
             }
-            notes.extend(cex);
-            PairVerdict::Mismatch
+            SmtVerdict::EquivalentUnsat => {
+                if idx + 1 == depths.len() {
+                    report.verdict = PairVerdict::BoundedNoDifference;
+                    report.notes = notes;
+                    return Ok(report);
+                }
+            }
+            SmtVerdict::SolverUnavailable => {
+                notes.push(format!("bounded query at step {k}: solver gave no answer"));
+                report.verdict = PairVerdict::Inconclusive;
+                report.notes = notes;
+                return Ok(report);
+            }
         }
-        SmtVerdict::SolverUnavailable => {
-            notes.push("bounded query: solver gave no answer".to_string());
-            PairVerdict::Inconclusive
-        }
-    };
+    }
     report.notes = notes;
     Ok(report)
 }

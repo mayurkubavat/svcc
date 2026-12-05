@@ -224,6 +224,7 @@ pub struct SecOptions {
     /// is held inactive without being listed when `latency > 0`.
     pub hold: Vec<(String, u64)>,
     pub bound: Option<u32>,
+    pub timeout_ms: Option<u32>,
 }
 
 fn top_of(filename: &str, src: &str, top: &Option<String>) -> Result<String, SvccError> {
@@ -288,6 +289,9 @@ pub fn prove_sec(
     };
     if let Some(b) = opts.bound {
         popts.bound = b;
+    }
+    if let Some(t) = opts.timeout_ms {
+        popts.timeout_ms = t;
     }
     if opts.latency > 0 {
         popts.arbitrary_start = true;
