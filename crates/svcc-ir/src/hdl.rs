@@ -379,6 +379,12 @@ pub struct Process {
     pub merged_from: u32,
     /// Source line of the (first) originating block, `0` when synthetic.
     pub line: u32,
+    /// 1-based source column of the originating block, `0` when unknown or synthetic.
+    #[serde(default)]
+    pub column: u32,
+    /// Macro call-site `(file, line)` when the process originated from a macro expansion.
+    #[serde(default)]
+    pub macro_expansion: Option<(String, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +456,12 @@ pub struct Module {
     pub instances: Vec<Instance>,
     pub file: String,
     pub line: u32,
+    /// 1-based source column of the module declaration, `0` when unknown.
+    #[serde(default)]
+    pub column: u32,
+    /// Macro call-site `(file, line)` when the module originated from a macro expansion.
+    #[serde(default)]
+    pub macro_expansion: Option<(String, u32)>,
 }
 
 /// Elaborated design: modules in dependency order (leaf modules first).

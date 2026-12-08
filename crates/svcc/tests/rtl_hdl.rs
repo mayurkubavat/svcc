@@ -244,3 +244,74 @@ fn multi_file_design_arguments() {
     assert_eq!(design.tops, vec!["top".to_string()]);
     assert!(code.contains("sc_dt::sc_uint<6>(a.read() + 5U)"), "{code}");
 }
+
+#[test]
+fn filelist_dash_f_capital_f_c_timescale_and_libs_lower_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("svcc-rtl-fl-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub/rtl")).unwrap();
+    std::fs::create_dir_all(dir.join("sub/inc")).unwrap();
+    std::fs::create_dir_all(dir.join("sub/ylib")).unwrap();
+
+    std::fs::write(dir.join("sub/inc/cfg.svh"), "`define DW 6\n").unwrap();
+    std::fs::write(
+        dir.join("sub/ylib/inv_cell.sv"),
+        "module inv_cell(input logic a, output logic y); assign y = ~a; endmodule\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("sub/rtl/leaf.sv"),
+        "`include \"cfg.svh\"\nmodule leaf #(parameter int N = 1)(input logic [`DW-1:0] a, output logic [`DW-1:0] y);\n  assign y = a + N;\nendmodule\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("sub/rtl/top.sv"),
+        "module top #(parameter int K = 3)(input logic [5:0] a, output logic [5:0] y, output logic yi);\n  leaf #(.N(K)) u_leaf (.a(a), .y(y));\n  inv_cell u_inv (.a(a[0]), .y(yi));\nendmodule\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("sub/sub.f"),
+        "-timescale 1ns/1ps\n+incdir+inc\n-y ylib\n+libext+.sv\n-C rtl\nleaf.sv\ntop.sv\n",
+    )
+    .unwrap();
+    let args = vec![
+        "-F".to_string(),
+        dir.join("sub/sub.f").display().to_string(),
+        "-G".to_string(),
+        "K=4".to_string(),
+        "-top".to_string(),
+        "top".to_string(),
+    ];
+    let (code, design) = svcc::sv_rtl_args_to_sc(&args).expect("sv_rtl_args_to_sc");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(design.tops, vec!["top".to_string()]);
+    assert!(code.contains("sc_dt::sc_uint<6>(a.read() + 4U)"), "{code}");
+    assert!(code.contains("SC_MODULE(inv_cell)"), "{code}");
+}
+
+#[test]
+fn macro_expanded_rtl_preserves_sv_source_and_macro_provenance_in_systemc() {
+    let sv = r#"`define MK_INC(Y, A) assign Y = A + 8'd1;
+module macro_dut(input logic [7:0] a, output logic [7:0] y);
+  `MK_INC(y, a)
+endmodule
+"#;
+    let (code, design) = svcc::sv_rtl_to_sc("macro_dut.sv", sv, &[]).expect("convert");
+    let m = design.module("macro_dut").expect("macro_dut");
+    assert_eq!(m.file, "macro_dut.sv");
+    assert_eq!(m.line, 2);
+    assert!(m.column > 0);
+    assert_eq!(m.processes.len(), 1);
+    assert_eq!(
+        m.processes[0].macro_expansion,
+        Some(("macro_dut.sv".to_string(), 3))
+    );
+    assert!(
+        code.contains("// module macro_dut (macro_dut.sv:2:"),
+        "{code}"
+    );
+    assert!(
+        code.contains("// svcc:src macro_dut.sv:") && code.contains("macro macro_dut.sv:3"),
+        "{code}"
+    );
+}

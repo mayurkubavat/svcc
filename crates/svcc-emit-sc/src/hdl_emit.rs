@@ -577,7 +577,14 @@ impl<'a> Em<'a> {
             let _ = write!(out, " #({})", ps.join(", "));
         }
         if !m.file.is_empty() {
-            let _ = write!(out, " ({}:{})", m.file, m.line);
+            if m.column > 0 {
+                let _ = write!(out, " ({}:{}:{})", m.file, m.line, m.column);
+            } else {
+                let _ = write!(out, " ({}:{})", m.file, m.line);
+            }
+            if let Some((ef, el)) = &m.macro_expansion {
+                let _ = write!(out, " [macro {}:{}]", ef, el);
+            }
         }
         out.push('\n');
         let _ = writeln!(out, "SC_MODULE({}) {{", class_cname(&m.name));
@@ -866,6 +873,17 @@ impl<'a> Em<'a> {
             }
         }
 
+        if p.line > 0 && !self.m.file.is_empty() {
+            let mut loc_s = if p.column > 0 {
+                format!("{}:{}:{}", self.m.file, p.line, p.column)
+            } else {
+                format!("{}:{}", self.m.file, p.line)
+            };
+            if let Some((ef, el)) = &p.macro_expansion {
+                let _ = write!(loc_s, " macro {ef}:{el}");
+            }
+            let _ = writeln!(out, "  // svcc:src {loc_s}");
+        }
         let _ = writeln!(out, "  void {}() {{", cname(&p.name));
         out.push_str(&body);
         out.push_str("  }\n");

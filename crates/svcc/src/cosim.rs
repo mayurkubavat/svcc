@@ -546,7 +546,8 @@ fn reference_wrapper(top: &Module, args: &[String]) -> (String, Vec<String>) {
 }
 
 /// Translates design arguments to Verilator's spelling (`-G name=value` -> `-Gname=value`,
-/// relative paths made absolute because Verilator runs from another directory).
+/// filelists `-f`/`-F`/`-C` expanded, relative paths made absolute because Verilator runs
+/// from another directory).
 fn verilator_design_args(args: &[String]) -> Vec<String> {
     let abs = |p: &str| {
         Path::new(p)
@@ -554,6 +555,39 @@ fn verilator_design_args(args: &[String]) -> Vec<String> {
             .map(|x| x.display().to_string())
             .unwrap_or_else(|_| p.to_string())
     };
+    if let Ok(fl) = svcc_front_sv::hdl_lower::parse_filelist_args(args) {
+        let mut out = Vec::new();
+        for d in &fl.include_dirs {
+            out.push(format!("+incdir+{}", abs(&d.value.display().to_string())));
+        }
+        for item in &fl.defines {
+            match &item.value.1 {
+                Some(v) => out.push(format!("+define+{}={}", item.value.0, v)),
+                None => out.push(format!("+define+{}", item.value.0)),
+            }
+        }
+        for u in &fl.undefines {
+            out.push(format!("+undefine+{}", u.value));
+        }
+        for d in &fl.library_dirs {
+            out.push("-y".into());
+            out.push(abs(&d.value.display().to_string()));
+        }
+        for f in &fl.library_files {
+            out.push("-v".into());
+            out.push(abs(&f.value.display().to_string()));
+        }
+        if !fl.library_exts.is_empty() {
+            out.push(format!("+libext+{}", fl.library_exts.join("+")));
+        }
+        for item in &fl.param_overrides {
+            out.push(format!("-G{}={}", item.value.0, item.value.1));
+        }
+        for s in &fl.sources {
+            out.push(abs(&s.value.display().to_string()));
+        }
+        return out;
+    }
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -561,8 +595,10 @@ fn verilator_design_args(args: &[String]) -> Vec<String> {
         if a == "-G" && i + 1 < args.len() {
             out.push(format!("-G{}", args[i + 1]));
             i += 2;
-        } else if a == "-f" && i + 1 < args.len() {
-            out.push("-f".into());
+        } else if (a == "-f" || a == "-F" || a == "-v" || a == "-y" || a == "-I")
+            && i + 1 < args.len()
+        {
+            out.push(a.clone());
             out.push(abs(&args[i + 1]));
             i += 2;
         } else if let Some(d) = a.strip_prefix("+incdir+") {
@@ -584,16 +620,36 @@ fn tail(s: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-/// Converts `sv_path`, builds the two models and runs the comparison.
+/// Converts `sv_path` (plus any extra `opts.design_args`), builds the two models and runs the comparison.
 ///
 /// Both models are built from the same text: svcc does not define `VERILATOR`, so the
 /// reference is built with it undefined. Where the source hides code from Verilator that
 /// Verilator cannot build (assertions with constructs it does not support), the comparison is
 /// redone with `VERILATOR` defined for both, and the report says so.
 pub fn run_cosim(sv_path: &str, opts: &CosimOptions) -> Result<CosimReport, SvccError> {
-    match run_cosim_with(sv_path, opts, false) {
+    let mut all_args = vec![sv_path.to_string()];
+    all_args.extend(opts.design_args.iter().cloned());
+    run_cosim_args_inner(&all_args, opts)
+}
+
+/// Converts a design given as command-line / filelist arguments (`<in.sv>`, `-f`, `-F`, `-C`,
+/// `+incdir+`, `+define+`, `-G`), builds both models, and runs differential cosimulation.
+pub fn run_cosim_args(
+    design_args: &[String],
+    opts: &CosimOptions,
+) -> Result<CosimReport, SvccError> {
+    let mut all_args = design_args.to_vec();
+    all_args.extend(opts.design_args.iter().cloned());
+    run_cosim_args_inner(&all_args, opts)
+}
+
+fn run_cosim_args_inner(
+    design_args: &[String],
+    opts: &CosimOptions,
+) -> Result<CosimReport, SvccError> {
+    match run_cosim_with(design_args, opts, false) {
         Err(e) if opts.header.is_none() && e.message.contains("build failed in") => {
-            run_cosim_with(sv_path, opts, true).map_err(|e2| {
+            run_cosim_with(design_args, opts, true).map_err(|e2| {
                 SvccError::new(
                     STAGE,
                     format!(
@@ -636,18 +692,21 @@ fn allocate_work_dir(opts: &CosimOptions, top_def: &str) -> (PathBuf, TempWorkDi
 }
 
 fn run_cosim_with(
-    sv_path: &str,
+    design_args: &[String],
     opts: &CosimOptions,
     verilator_macro: bool,
 ) -> Result<CosimReport, SvccError> {
-    let (code, design) = if opts.design_args.is_empty() && !verilator_macro {
+    let single_plain = design_args.len() == 1
+        && !design_args[0].starts_with('-')
+        && !design_args[0].starts_with('+');
+    let (code, design) = if single_plain && !verilator_macro {
+        let sv_path = &design_args[0];
         let src = std::fs::read_to_string(sv_path)
             .map_err(|e| SvccError::new("io", format!("cannot read {sv_path}: {e}")))?;
         let tops: Vec<String> = opts.top.iter().cloned().collect();
         crate::sv_rtl_to_sc(sv_path, &src, &tops)?
     } else {
-        let mut args = vec![sv_path.to_string()];
-        args.extend(opts.design_args.iter().cloned());
+        let mut args = design_args.to_vec();
         if verilator_macro {
             args.push("+define+VERILATOR".into());
         }
@@ -700,9 +759,6 @@ fn run_cosim_with(
                 .any(|f| p.join(f).exists())
         })
         .ok_or_else(|| SvccError::new(STAGE, "libsystemc not found under SYSTEMC_HOME"))?;
-    let sv_abs = Path::new(sv_path)
-        .canonicalize()
-        .map_err(|e| SvccError::new("io", e.to_string()))?;
     // Verilator builds a module that instantiates itself without its children when that
     // module is the top level (seen in 5.052 and 5.055). The reference then gets a wrapper
     // top, so the recursive module is an ordinary instance.
@@ -710,7 +766,7 @@ fn run_cosim_with(
         .modules
         .iter()
         .any(|m| m.name != top.name && m.definition == top.definition);
-    let mut ref_args = verilator_design_args(&opts.design_args);
+    let mut ref_args = verilator_design_args(design_args);
     let ref_top = if recursive_top {
         let (wrapper, rest) = reference_wrapper(top, &ref_args);
         write("svcc_cosim_ref.sv", &wrapper)?;
@@ -747,7 +803,6 @@ fn run_cosim_with(
         ))
         .arg("-LDFLAGS")
         .arg(format!("-L{0} -Wl,-rpath,{0} -lsystemc", lib.display()))
-        .arg(&sv_abs)
         .args(&ref_args)
         .arg(work.join("tb.cpp"))
         .output()
@@ -880,5 +935,40 @@ mod temp_dir_tests {
             "explicit --keep work dir should be preserved"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verilator_design_args_expands_leading_flags_and_filelists() {
+        let dir = std::env::temp_dir().join(format!("svcc-cosim-vargs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("rtl")).unwrap();
+        std::fs::create_dir_all(dir.join("inc")).unwrap();
+        std::fs::write(dir.join("rtl/dut.sv"), "module dut; endmodule\n").unwrap();
+        std::fs::write(
+            dir.join("files.f"),
+            "-C rtl\ndut.sv\n+incdir+../inc\n+define+WIDTH=8\n",
+        )
+        .unwrap();
+
+        let args = vec![
+            "-F".to_string(),
+            dir.join("files.f").display().to_string(),
+            "-G".to_string(),
+            "P=4".to_string(),
+        ];
+        let vargs = verilator_design_args(&args);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(vargs.iter().any(|a| a.starts_with("+incdir+")), "{vargs:?}");
+        assert!(vargs.contains(&"+define+WIDTH=8".to_string()), "{vargs:?}");
+        assert!(vargs.contains(&"-GP=4".to_string()), "{vargs:?}");
+        assert!(
+            vargs.iter().any(|a| a.ends_with("dut.sv")),
+            "expected resolved dut.sv in {vargs:?}"
+        );
+        assert!(
+            !vargs.iter().any(|a| a == "-f" || a == "-C"),
+            "filelist flags should be expanded: {vargs:?}"
+        );
     }
 }

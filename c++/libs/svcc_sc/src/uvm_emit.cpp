@@ -337,14 +337,35 @@ void EmitCovergroup(const CovergroupDecl& cg, std::string& out, std::string_view
     out += "\n" + std::string(indent) + "  };\n";
   }
   for (const AstCrossDecl& cx : cg.crosses) {
-    out += std::string(indent) + "  fc4sc::cross<uint64_t> " + cx.name + "{this, \"" + cx.name +
-           "\"";
+    out +=
+        std::string(indent) + "  fc4sc::cross<uint64_t> " + cx.name + "{this, \"" + cx.name + "\"";
     for (const std::string& ref : cx.coverpoints) {
       out += ", &" + ref;
     }
     out += "};\n";
   }
   out += std::string(indent) + "};\n";
+}
+
+void EmitSvSourceCommentLine(const sv::syntax::SourceManager* sources, sv::SourceLoc loc,
+                             std::string& out) {
+  if (sources == nullptr || !loc.IsKnown()) {
+    return;
+  }
+  const sv::SourceLoc call_loc = sources->ResolveCallSiteLoc(loc);
+  const sv::syntax::SourceFile* call_file = sources->GetFile(call_loc.file);
+  if (call_file == nullptr) {
+    return;
+  }
+  out += sv::Format("// svcc:src {}:{}:{}", call_file->path, call_loc.line,
+                    call_loc.column > 0 ? call_loc.column : 1u);
+  if (loc.HasExpansion()) {
+    const sv::syntax::SourceFile* def_file = sources->GetFile(loc.file);
+    const std::string_view def_path =
+        (def_file != nullptr) ? std::string_view(def_file->path) : "<unknown>";
+    out += sv::Format(" (macro {}:{}:{})", def_path, loc.line, loc.column > 0 ? loc.column : 1u);
+  }
+  out.push_back('\n');
 }
 
 void EmitTypedef(const TypedefDecl& td, std::string& out) {
@@ -487,15 +508,18 @@ sv::Result<std::string> EmitUvmTestbench(const CompilationUnit& unit,
   out += "\n";
 
   for (const TypedefDecl* td : tds) {
+    EmitSvSourceCommentLine(options.sources, td->loc, out);
     EmitTypedef(*td, out);
   }
   for (const CovergroupDecl* cg : top_cgs) {
     if (options.emit_fc4sc) {
+      EmitSvSourceCommentLine(options.sources, cg->loc, out);
       EmitCovergroup(*cg, out, "");
       out += "\n";
     }
   }
   for (const ClassDecl* cls : classes) {
+    EmitSvSourceCommentLine(options.sources, cls->loc, out);
     EmitClass(*cls, out, options);
   }
 

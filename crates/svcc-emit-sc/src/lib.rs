@@ -260,6 +260,13 @@ fn emit_sc_class(
         UvmRole::Object | UvmRole::PlainClass => "uvm::uvm_object".to_string(),
     };
 
+    let prov_span = cls.provenance.format_span();
+    if !prov_span.is_empty() {
+        let _ = writeln!(out, "// svcc:src {prov_span}");
+    }
+    for mu in &cls.provenance.macro_uses {
+        let _ = writeln!(out, "// svcc:macro {}", format_macro_provenance(mu));
+    }
     let _ = writeln!(out, "class {} : public {} {{", cls.name, base_cpp);
     out.push_str("public:\n");
     if cls.role.is_component() {
@@ -298,6 +305,14 @@ fn emit_sc_class(
 
     // Member fields
     for f in &cls.fields {
+        if let Some(mu) = &f.macro_use {
+            let _ = writeln!(
+                out,
+                "  // svcc:field_macro {} {}",
+                f.name,
+                format_macro_provenance(mu)
+            );
+        }
         let cpp_ty = format_cpp_type(&f.ty);
         if f.is_randc {
             let _ = writeln!(out, "  // svcc:randc {}", f.name);
@@ -551,6 +566,26 @@ fn emit_sc_class(
 
     out.push_str("};\n\n");
     Ok(())
+}
+
+fn format_macro_provenance(mu: &svcc_ir::MacroCallProvenance) -> String {
+    let args = mu
+        .args
+        .iter()
+        .map(|a| a.replace(['\r', '\n'], " "))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let span = mu.format_span();
+    let call = if args.is_empty() {
+        format!("`{}", mu.name)
+    } else {
+        format!("`{}({})", mu.name, args)
+    };
+    if span.is_empty() {
+        call
+    } else {
+        format!("{call} @ {span}")
+    }
 }
 
 fn emit_sc_sched_ops(out: &mut String, ops: &[SchedOp], indent: &str, depth: usize) {

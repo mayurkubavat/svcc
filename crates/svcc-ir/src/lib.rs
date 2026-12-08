@@ -37,13 +37,72 @@ pub enum SourceLang {
     Synthetic,
 }
 
+/// Structured provenance of a SystemVerilog macro invocation (captured from `svlang::syntax::MacroUse`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroCallProvenance {
+    pub name: String,
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    pub end_line: u32,
+    pub end_column: u32,
+    pub args: Vec<String>,
+    pub defined: bool,
+}
+
+impl MacroCallProvenance {
+    /// Formats the call-site span as `file:line:col-end_line:end_col` (or shorter when fields are 0).
+    pub fn format_span(&self) -> String {
+        if self.file.is_empty() && self.line == 0 {
+            return String::new();
+        }
+        if self.column > 0 && self.end_line > 0 && self.end_column > 0 {
+            format!(
+                "{}:{}:{}-{}:{}",
+                self.file, self.line, self.column, self.end_line, self.end_column
+            )
+        } else if self.column > 0 {
+            format!("{}:{}:{}", self.file, self.line, self.column)
+        } else {
+            format!("{}:{}", self.file, self.line)
+        }
+    }
+}
+
 /// Source provenance preserved across bidirectional round-trips.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
     pub source_lang: Option<SourceLang>,
     pub file: String,
     pub line: u32,
+    #[serde(default)]
+    pub column: u32,
+    #[serde(default)]
+    pub end_line: u32,
+    #[serde(default)]
+    pub end_column: u32,
     pub original_macros: Vec<String>,
+    #[serde(default)]
+    pub macro_uses: Vec<MacroCallProvenance>,
+}
+
+impl Provenance {
+    /// Formats the source span as `file:line:col-end_line:end_col` (or shorter when fields are 0).
+    pub fn format_span(&self) -> String {
+        if self.file.is_empty() && self.line == 0 {
+            return String::new();
+        }
+        if self.column > 0 && self.end_line > 0 && self.end_column > 0 {
+            format!(
+                "{}:{}:{}-{}:{}",
+                self.file, self.line, self.column, self.end_line, self.end_column
+            )
+        } else if self.column > 0 {
+            format!("{}:{}:{}", self.file, self.line, self.column)
+        } else {
+            format!("{}:{}", self.file, self.line)
+        }
+    }
 }
 
 // ============================================================================
@@ -273,6 +332,9 @@ pub struct FieldDecl {
     pub is_randc: bool,
     pub ops: FieldOps,
     pub ral_meta: Option<RalFieldMeta>,
+    /// Macro call-site provenance when field policies originated from a `` `uvm_field_* `` macro.
+    #[serde(default)]
+    pub macro_use: Option<MacroCallProvenance>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

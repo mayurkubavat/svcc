@@ -98,23 +98,32 @@ fn run_cli() -> Result<(), SvccError> {
                 .cloned()
                 .collect();
             let (design_args, own) = split_design_args(&filtered, &["-o", "--top", "--upf"]);
-            let input = design_args.first().ok_or_else(|| {
-                SvccError::new(
+            let Some(first_arg) = design_args.first() else {
+                return Err(SvccError::new(
                     "cli",
                     "usage: svcc rtl2sc <in.sv> [more.sv ...] [-f <list>] [+incdir+<dir>] [+define+<d>] [-G <p>=<v>] [--top <module>] [--upf <intent.upf>] [--verilator-bridge] [-o <out.hpp>]",
-                )
-            })?;
+                ));
+            };
+            let is_single_source = design_args.len() == 1
+                && !first_arg.starts_with('-')
+                && !first_arg.starts_with('+');
             let top = parse_opt_flag(&own, "--top");
             let code = if let Some(upf_p) = parse_opt_flag(&own, "--upf") {
-                let src = fs::read_to_string(input)
-                    .map_err(|e| SvccError::new("io", format!("cannot read {input}: {e}")))?;
-                svcc::upf::emit_upf_sc_file(input, &src, Path::new(&upf_p), top)?
+                if is_single_source {
+                    let src = fs::read_to_string(first_arg).map_err(|e| {
+                        SvccError::new("io", format!("cannot read {first_arg}: {e}"))
+                    })?;
+                    svcc::upf::emit_upf_sc_file(first_arg, &src, Path::new(&upf_p), top)?
+                } else {
+                    svcc::upf::emit_upf_sc_args(&design_args, Path::new(&upf_p), top)?
+                }
             } else {
-                let (mut code, design) = if design_args.len() == 1 {
-                    let src = fs::read_to_string(input)
-                        .map_err(|e| SvccError::new("io", format!("cannot read {input}: {e}")))?;
+                let (mut code, design) = if is_single_source {
+                    let src = fs::read_to_string(first_arg).map_err(|e| {
+                        SvccError::new("io", format!("cannot read {first_arg}: {e}"))
+                    })?;
                     let tops: Vec<String> = top.into_iter().collect();
-                    svcc::sv_rtl_to_sc(input, &src, &tops)?
+                    svcc::sv_rtl_to_sc(first_arg, &src, &tops)?
                 } else {
                     let mut a = design_args.clone();
                     if let Some(t) = top {
@@ -143,14 +152,14 @@ fn run_cli() -> Result<(), SvccError> {
                 &args[1..],
                 &["--top", "--steps", "--seed", "--keep", "--header"],
             );
-            let input = design_args.first().ok_or_else(|| {
-                SvccError::new(
+            if design_args.is_empty() {
+                return Err(SvccError::new(
                     "cli",
                     "usage: svcc rtl-cosim <in.sv> [more.sv ...] [-f <list>] [+incdir+<dir>] [+define+<d>] [-G <p>=<v>] [--top <module>] [--steps N] [--seed S] [--keep <dir>] [--header <generated.hpp>]",
-                )
-            })?;
+                ));
+            }
             let opts = svcc::cosim::CosimOptions {
-                design_args: design_args[1..].to_vec(),
+                design_args: Vec::new(),
                 top: parse_opt_flag(&own, "--top"),
                 steps: parse_opt_flag(&own, "--steps")
                     .and_then(|s| s.parse().ok())
@@ -167,7 +176,7 @@ fn run_cli() -> Result<(), SvccError> {
                     None => None,
                 },
             };
-            let rep = svcc::cosim::run_cosim(input, &opts)?;
+            let rep = svcc::cosim::run_cosim_args(&design_args, &opts)?;
             println!(
                 "[PASS] cosim '{}': SystemC == Verilator on {} outputs, {} steps, {} comparisons{}",
                 rep.top,
@@ -432,7 +441,9 @@ fn run_cli() -> Result<(), SvccError> {
                 opts.timeout_ms = t;
             }
             // One plain source file, or a multi-file design (more files, -f, +incdir+, -G ...).
-            let single = design_args.len() == 1;
+            let single = design_args.len() == 1
+                && !design_args[0].starts_with('-')
+                && !design_args[0].starts_with('+');
             let src = if single {
                 fs::read_to_string(input)
                     .map_err(|e| SvccError::new("io", format!("cannot read {input}: {e}")))?

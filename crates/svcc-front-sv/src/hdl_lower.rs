@@ -17,9 +17,13 @@ use svcc_ir::hdl::{
 };
 use svcc_ir::SvccError;
 use svcc_svlang::elab::{
-    extract_subroutine_formals, BinaryOp, CVal, Child, ElabItem, ElabItemKind, ElaboratedDesign,
-    ExprArena, ExprBinder, ExprId, ExprKind, InsideItem, InstanceId, Loc, LocalBinding, LocalId,
-    PortDir, RtlType, SymbolId, SymbolKind, SysFunc, UnaryOp,
+    extract_subroutine_formals, resolve_loc_expansion, BinaryOp, CVal, Child, ElabItem,
+    ElabItemKind, ElaboratedDesign, ExprArena, ExprBinder, ExprId, ExprKind, InsideItem,
+    InstanceId, Loc, LocalBinding, LocalId, PortDir, RtlType, SymbolId, SymbolKind, SysFunc,
+    UnaryOp,
+};
+use svcc_svlang::source::{
+    compile_filelist, Dialect, Env, FileList, ProcessEnv, Severity as FileListSeverity,
 };
 use svcc_svlang::syntax::{Compilation, NodeId, Severity, SyntaxKind, Tree};
 
@@ -53,10 +57,63 @@ pub fn lower_hdl_design(
     lower_elaborated(comp.trees(), &elab.design)
 }
 
+/// Parses simulator CLI / filelist arguments (`-f`, `-F`, `-C`, `+incdir+`, `+define+`,
+/// `-timescale`, `-v`, `-y`, `+libext+`, `-G`, `-top`, `$VAR` expansion) using
+/// [`svcc_svlang::source::FileList`].
+pub fn parse_filelist_args(args: &[String]) -> Result<FileList, SvccError> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    parse_filelist_args_with_env(args, &cwd, &ProcessEnv)
+}
+
+/// Parses simulator CLI / filelist arguments relative to `cwd` using custom `env` variables.
+pub fn parse_filelist_args_with_env(
+    args: &[String],
+    cwd: &std::path::Path,
+    env: &dyn Env,
+) -> Result<FileList, SvccError> {
+    let filtered = args
+        .iter()
+        .map(String::as_str)
+        .filter(|&a| a != "--single-unit" && a != "--separate-units");
+    let list = FileList::read_args(filtered, cwd, Dialect::Any, env);
+    if let Some(o) = list.ignored.iter().find(|o| o.value.starts_with("--")) {
+        return Err(SvccError::new(
+            STAGE,
+            format!("{}: unknown command line argument '{}'", o.origin, o.value),
+        ));
+    }
+    let errs: Vec<String> = list
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == FileListSeverity::Error)
+        .map(|d| format!("{}: {}", d.origin, d.message))
+        .collect();
+    if !errs.is_empty() {
+        return Err(SvccError::new(STAGE, join_errs(&errs)));
+    }
+    Ok(list)
+}
+
+/// Elaborates and lowers a parsed [`FileList`] into a typed [`hdl::Design`].
+pub fn lower_hdl_from_filelist(list: &FileList) -> Result<hdl::Design, SvccError> {
+    let comp = compile_filelist(list).map_err(|e| SvccError::new(STAGE, e))?;
+    let (diags, elab) = comp.check();
+    let errs: Vec<String> = diags
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| format!("{}:{}:{}: {}", d.file, d.line, d.column, d.message))
+        .collect();
+    if !errs.is_empty() {
+        return Err(SvccError::new(FRONT_STAGE, join_errs(&errs)));
+    }
+    lower_elaborated(comp.trees(), &elab.design)
+}
+
 /// As [`lower_hdl_design`], for a design given as command-line style arguments: source files,
-/// `-f <filelist>`, `+incdir+<dir>`, `+define+<name>[=<value>]`, `-G <name>=<value>` and
-/// `-top <module>`.
+/// `-f` / `-F` filelists, `-C <dir>`, `+incdir+<dir>`, `+define+<name>[=<value>]`, `-timescale`,
+/// `-v`, `-y`, `+libext+`, `$VAR` expansion, `-G <name>=<value>`, and `-top <module>`.
 pub fn lower_hdl_from_args(args: &[String]) -> Result<hdl::Design, SvccError> {
+    let _list = parse_filelist_args(args)?;
     let comp = Compilation::from_args(args).map_err(|e| SvccError::new(STAGE, e.to_string()))?;
     let (diags, elab) = comp.check();
     let errs: Vec<String> = diags
@@ -452,6 +509,10 @@ struct Pos {
 }
 
 impl<'a> Lowerer<'a> {
+    fn macro_exp(&self, loc: Loc) -> Option<(String, u32)> {
+        resolve_loc_expansion(&self.design.files, loc)
+    }
+
     fn err(&mut self, loc: Loc, msg: impl AsRef<str>) {
         let file = self
             .design
@@ -708,6 +769,7 @@ impl<'a> Lowerer<'a> {
                     continue;
                 };
                 let pname = self.m.unique(&format!("assign_{nm}"));
+                let macro_expansion = self.macro_exp(sym.loc);
                 self.m.processes.push(Process {
                     name: pname,
                     kind: ProcKind::Comb,
@@ -725,6 +787,8 @@ impl<'a> Lowerer<'a> {
                     }],
                     merged_from: 1,
                     line: sym.loc.line,
+                    column: sym.loc.column,
+                    macro_expansion,
                 });
             }
         }
@@ -778,6 +842,7 @@ impl<'a> Lowerer<'a> {
             .get(inst.loc.file as usize)
             .cloned()
             .unwrap_or_default();
+        let macro_expansion = self.macro_exp(inst.loc);
         self.out.push(hdl::Module {
             name: name.clone(),
             definition: inst.definition.clone(),
@@ -798,6 +863,8 @@ impl<'a> Lowerer<'a> {
             instances: m.instances,
             file,
             line: inst.loc.line,
+            column: inst.loc.column,
+            macro_expansion,
         });
         Some(name)
     }
@@ -993,6 +1060,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let g = self.add_glue(&format!("{inst_name}_{pname}"), pty, pscalar);
                 let proc_name = self.m.unique(&format!("drive_{g}"));
+                let macro_expansion = self.macro_exp(pc.loc);
                 self.m.processes.push(Process {
                     name: proc_name,
                     kind: ProcKind::Comb,
@@ -1010,6 +1078,8 @@ impl<'a> Lowerer<'a> {
                     }],
                     merged_from: 1,
                     line: pc.loc.line,
+                    column: pc.loc.column,
+                    macro_expansion,
                 });
                 conns.push(Conn {
                     port: pname,
@@ -1053,6 +1123,7 @@ impl<'a> Lowerer<'a> {
                     None,
                 );
                 let proc_name = self.m.unique(&format!("sink_{g}"));
+                let macro_expansion = self.macro_exp(pc.loc);
                 self.m.processes.push(Process {
                     name: proc_name,
                     kind: ProcKind::Comb,
@@ -1060,6 +1131,8 @@ impl<'a> Lowerer<'a> {
                     body,
                     merged_from: 1,
                     line: pc.loc.line,
+                    column: pc.loc.column,
+                    macro_expansion,
                 });
                 conns.push(Conn {
                     port: pname,
@@ -1695,6 +1768,8 @@ impl<'a> Lowerer<'a> {
                     }],
                     merged_from: 1,
                     line: 0,
+                    column: 0,
+                    macro_expansion: None,
                 });
                 self.m.instances[*ii].conns[*ci] = Conn {
                     port: conn.port,
@@ -1790,7 +1865,11 @@ impl<'a> Lowerer<'a> {
             };
             let base: String = base.chars().take(48).collect();
             let name = self.m.unique(&base);
-            let line = procs.iter().map(|p| p.line).find(|l| *l != 0).unwrap_or(0);
+            let (line, column, macro_expansion) = procs
+                .iter()
+                .find(|p| p.line != 0)
+                .map(|p| (p.line, p.column, p.macro_expansion.clone()))
+                .unwrap_or((0, 0, None));
             let count = procs.iter().map(|p| p.merged_from).sum();
             let body = procs
                 .into_iter()
@@ -1806,6 +1885,8 @@ impl<'a> Lowerer<'a> {
                 body,
                 merged_from: count,
                 line,
+                column,
+                macro_expansion,
             });
         }
         self.m.processes = merged;
@@ -1845,6 +1926,7 @@ impl<'a> Lowerer<'a> {
                     }
                     let target = first_target(&body).unwrap_or_else(|| "net".into());
                     let name = self.m.unique(&format!("assign_{target}"));
+                    let macro_expansion = self.macro_exp(item.loc);
                     self.m.processes.push(Process {
                         name,
                         kind: ProcKind::Comb,
@@ -1852,6 +1934,8 @@ impl<'a> Lowerer<'a> {
                         body,
                         merged_from: 1,
                         line: item.loc.line,
+                        column: item.loc.column,
+                        macro_expansion,
                     });
                     continue;
                 }
@@ -1992,6 +2076,7 @@ impl<'a> Lowerer<'a> {
                             );
                             self.m.edge_glue.insert(key, g.clone());
                             let pname = self.m.unique(&format!("drive_{g}"));
+                            let macro_expansion = self.macro_exp(item.loc);
                             self.m.processes.push(Process {
                                 name: pname,
                                 kind: ProcKind::Comb,
@@ -2009,6 +2094,8 @@ impl<'a> Lowerer<'a> {
                                 }],
                                 merged_from: 1,
                                 line: item.loc.line,
+                                column: item.loc.column,
+                                macro_expansion,
                             });
                             edges.push(Edge {
                                 sig: g,
@@ -2047,6 +2134,7 @@ impl<'a> Lowerer<'a> {
             None => format!("{prefix}_L{}", item.loc.line),
         };
         let name = self.m.unique(&base);
+        let macro_expansion = self.macro_exp(item.loc);
         self.m.processes.push(Process {
             name,
             kind,
@@ -2054,6 +2142,8 @@ impl<'a> Lowerer<'a> {
             body,
             merged_from: 1,
             line: item.loc.line,
+            column: item.loc.column,
+            macro_expansion,
         });
     }
 
@@ -4716,6 +4806,8 @@ impl<'a> Lowerer<'a> {
                     }],
                     merged_from: 1,
                     line: 0,
+                    column: 0,
+                    macro_expansion: None,
                 });
                 new_conn = Some(hdl::Conn {
                     port: en_port,
@@ -4822,6 +4914,8 @@ impl<'a> Lowerer<'a> {
                     }],
                     merged_from: 1,
                     line: 0,
+                    column: 0,
+                    macro_expansion: None,
                 });
                 f.ens = vec![Expr::Sig {
                     name: en_port,
@@ -5124,4 +5218,80 @@ fn wrap_with_enable(p: &mut Process, en: Expr) {
         then_s: vec![Stmt::Block { locals, body }],
         else_s: Vec::new(),
     }];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn filelist_parses_dash_f_capital_f_c_timescale_libs_and_env_vars() {
+        let dir = std::env::temp_dir().join(format!("svcc-fl-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub/rtl")).unwrap();
+        std::fs::create_dir_all(dir.join("sub/inc")).unwrap();
+        std::fs::create_dir_all(dir.join("sub/lib")).unwrap();
+        std::fs::create_dir_all(dir.join("sub/ylib")).unwrap();
+
+        std::fs::write(dir.join("sub/inc/defs.svh"), "`define W 8\n").unwrap();
+        std::fs::write(
+            dir.join("sub/lib/vfile.v"),
+            "module lib_buf(input logic a, output logic y); assign y = a; endmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sub/ylib/y_inv.sv"),
+            "module y_inv(input logic a, output logic y); assign y = ~a; endmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sub/rtl/leaf.sv"),
+            "`include \"defs.svh\"\nmodule leaf(input logic [`W-1:0] a, output logic [`W-1:0] y);\n  assign y = a + `BIAS;\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sub/rtl/top.sv"),
+            "module top(input logic [7:0] a, output logic [7:0] y, output logic z, output logic zi);\n  leaf u1(.a(a), .y(y));\n  lib_buf u2(.a(a[0]), .y(z));\n  y_inv u3(.a(a[0]), .y(zi));\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sub/design.f"),
+            "-timescale 1ns/1ps\n+incdir+inc\n+define+BIAS=2\n-v lib/vfile.v\n-y ylib\n+libext+.sv\n-C rtl\n${LEAF_FILE}\ntop.sv\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("root.f"), "-F sub/design.f\n-top top\n").unwrap();
+
+        let env: BTreeMap<String, String> =
+            [("LEAF_FILE".to_string(), "leaf.sv".to_string())].into();
+        let args = vec!["-f".to_string(), "root.f".to_string()];
+        let list = parse_filelist_args_with_env(&args, &dir, &env).expect("parse_filelist");
+        assert_eq!(list.timescale_value(), Some("1ns/1ps"));
+        assert_eq!(list.library_exts, vec![".sv".to_string()]);
+        assert_eq!(list.library_files.len(), 1);
+        assert_eq!(list.library_dirs.len(), 1);
+        assert_eq!(list.sources.len(), 2);
+
+        let design = lower_hdl_from_filelist(&list).expect("lower_hdl_from_filelist");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(design.tops, vec!["top".to_string()]);
+        let top = design.module("top").expect("top module");
+        assert!(top.file.ends_with("top.sv"));
+        assert!(top.line > 0);
+        assert!(top.column > 0);
+    }
+
+    #[test]
+    fn filelist_reports_undefined_env_var_with_origin() {
+        let dir = std::env::temp_dir().join(format!("svcc-fl-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bad.f"), "\n$NO_SUCH_SVCC_VAR/foo.sv\n").unwrap();
+        let env: BTreeMap<String, String> = BTreeMap::new();
+        let args = vec!["-f".to_string(), "bad.f".to_string()];
+        let err = parse_filelist_args_with_env(&args, &dir, &env).expect_err("must fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.message.contains("bad.f:2"), "{}", err.message);
+        assert!(err.message.contains("NO_SUCH_SVCC_VAR"), "{}", err.message);
+    }
 }

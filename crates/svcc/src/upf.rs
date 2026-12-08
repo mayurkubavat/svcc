@@ -229,6 +229,39 @@ pub fn emit_upf_sc_file(
     svcc_emit_sc::hdl_emit::emit_hdl_design(&rep.design)
 }
 
+/// Emits power-instrumented C++17 SystemC from multi-file/filelist SystemVerilog RTL args + `.upf`.
+pub fn emit_upf_sc_args(
+    args: &[String],
+    upf_path: &Path,
+    top: Option<String>,
+) -> Result<String, SvccError> {
+    let mut a = args.to_vec();
+    if let Some(t) = &top {
+        a.push("-top".into());
+        a.push(t.clone());
+    }
+    let base = svcc_front_sv::hdl_lower::lower_hdl_from_args(&a)?;
+    let opts = UpfLowerOptions {
+        top,
+        expose_violation_port: true,
+        expose_obs_outputs: false,
+        emit_sva: false,
+    };
+    let objs = collect_design_objects(&base, opts.top.as_deref());
+    let intent = parse_upf_file(upf_path, &objs)?;
+    let rep = lower_design_with_upf(&base, &intent, &opts)?;
+    if rep.has_static_errors() {
+        let msgs: Vec<String> = rep
+            .static_findings
+            .iter()
+            .filter(|f| f.severity == UpfSeverity::Error)
+            .map(|f| format!("{}: {}", f.code, f.message))
+            .collect();
+        return Err(SvccError::new(STAGE, msgs.join("; ")));
+    }
+    svcc_emit_sc::hdl_emit::emit_hdl_design(&rep.design)
+}
+
 /// Runs all formal UPF verification gates on `input_path` + `upf_path` via Btor2 + Z3.
 pub fn prove_upf_file(
     input_path: &str,

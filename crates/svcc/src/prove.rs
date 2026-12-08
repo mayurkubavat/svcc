@@ -162,7 +162,7 @@ fn prove_rtl_design(
         outputs: &spec.outputs,
     };
     let ir_top = format!("svcc_ir__{}", top.name);
-    let lowering = prove_btor2_pair(
+    let mut lowering = prove_btor2_pair(
         &spec_side,
         &PairSide {
             btor2: &ir.btor2,
@@ -172,8 +172,9 @@ fn prove_rtl_design(
         &outputs,
         &popts,
     )?;
+    let prov_note = format_rtl_provenance(top);
 
-    let (generated_cpp, cpp_unchecked) = match svcc_front_sc::hdl_lift::lift_hdl_design(&code) {
+    let (mut generated_cpp, cpp_unchecked) = match svcc_front_sc::hdl_lift::lift_hdl_design(&code) {
         Ok(lifted) => {
             // A module whose name is reserved in C++ is written with a trailing underscore.
             let ltop = lifted
@@ -205,12 +206,37 @@ fn prove_rtl_design(
         }
         Err(e) => (None, Some(e.to_string())),
     };
+    if let Some(note) = prov_note {
+        if lowering.verdict != PairVerdict::ProvedInductive || top.macro_expansion.is_some() {
+            lowering.notes.push(note.clone());
+        }
+        if let Some(cpp) = &mut generated_cpp {
+            if cpp.verdict != PairVerdict::ProvedInductive || top.macro_expansion.is_some() {
+                cpp.notes.push(note);
+            }
+        }
+    }
     Ok(RtlProveReport {
         top: top.name.clone(),
         lowering,
         generated_cpp,
         cpp_unchecked,
     })
+}
+
+fn format_rtl_provenance(top: &svcc_ir::hdl::Module) -> Option<String> {
+    if top.file.is_empty() && top.line == 0 {
+        return None;
+    }
+    let mut s = if top.column > 0 {
+        format!("source: {}:{}:{}", top.file, top.line, top.column)
+    } else {
+        format!("source: {}:{}", top.file, top.line)
+    };
+    if let Some((ef, el)) = &top.macro_expansion {
+        s.push_str(&format!(" (expanded from macro at {ef}:{el})"));
+    }
+    Some(s)
 }
 
 #[derive(Clone, Debug, Default)]

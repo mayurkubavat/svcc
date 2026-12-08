@@ -37,4 +37,46 @@ for u in apb_timer_item.sv axi4_burst_env.sv uart_ral_sva.sv; do
   "${SVCC_BIN}" sv2uvm "${SVCC_ROOT}/testdata/sv/${u}" >/dev/null
   echo "  sv2uvm ${u}: OK"
 done
+
+echo "==> [4b] CLI smoke: svcc-cpp filelist (-f/-C/+incdir+/+define+/-I/-D/-top/-timescale/-G/\$VAR/-vcs-compat)"
+SMOKE_DIR="$(mktemp -d)"
+trap 'rm -rf "${SMOKE_DIR}"' EXIT
+mkdir -p "${SMOKE_DIR}/sub/rtl" "${SMOKE_DIR}/sub/inc" "${SMOKE_DIR}/extra_inc"
+printf '`define ADD_VAL 8\x27d2\n' > "${SMOKE_DIR}/sub/inc/defs.svh"
+printf '`define UVM_TAG 1\n' > "${SMOKE_DIR}/extra_inc/uvm_defs.svh"
+cat > "${SMOKE_DIR}/sub/rtl/leaf.sv" <<'EOF'
+`include "defs.svh"
+module leaf #(parameter int K = 1) (input logic [7:0] a, output logic [7:0] y);
+  assign y = a + `ADD_VAL + K[7:0];
+endmodule
+EOF
+cat > "${SMOKE_DIR}/sub/rtl/top.sv" <<'EOF'
+module top #(parameter int P = 1) (input logic [7:0] a, output logic [7:0] y, output logic eq_w);
+  leaf #(.K(P)) u_leaf (.a(a), .y(y));
+  assign eq_w = (a =?= 8'd0);
+endmodule
+EOF
+cat > "${SMOKE_DIR}/sub/top.f" <<'EOF'
+-timescale 1ns/1ps
++incdir+inc
++define+FROM_FL=1
+-C rtl
+leaf.sv
+top.sv
+EOF
+cat > "${SMOKE_DIR}/uvm_smoke.sv" <<'EOF'
+`include "uvm_defs.svh"
+class smoke_item extends uvm_sequence_item;
+  rand bit [7:0] addr;
+  constraint c_a { addr != 8'h0; }
+endclass
+EOF
+export SVCC_SMOKE_INC="${SMOKE_DIR}/extra_inc"
+"${SVCC_BIN}" sv2sc -F "${SMOKE_DIR}/sub/top.f" -G P=3 -top top -vcs-compat -o "${SMOKE_DIR}/out.hpp"
+grep -q "SC_MODULE(top)" "${SMOKE_DIR}/out.hpp"
+grep -q "svcc:src" "${SMOKE_DIR}/out.hpp"
+"${SVCC_BIN}" rtl-prove -F "${SMOKE_DIR}/sub/top.f" -G P=3 -top top -vcs-compat
+"${SVCC_BIN}" sv2uvm -I '$SVCC_SMOKE_INC' -D EXTRA_DEF=1 "${SMOKE_DIR}/uvm_smoke.sv" >/dev/null
+echo "  CLI filelist + -vcs-compat smoke: OK"
+
 echo "svcc/c++ gate: ALL 4 CHECKS PASSED (${PROVED}/${TOTAL} corpus designs formally proved by Z3 + 3/3 UVM/CRAVE/FC4SC)"

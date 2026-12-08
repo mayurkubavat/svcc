@@ -17,13 +17,15 @@ use std::time::Instant;
 use svcc_ir::{
     BinKind, ClassDecl, ClockingDecl, ConstraintBlock, CovBin, CovergroupDecl, CoverpointDecl,
     CrossDecl, CrvArena, EnumDecl, FieldDecl, FieldOps, Frontend, FrontendMetrics, IrModule,
-    IrType, JoinKind, MethodDecl, OwnershipMode, PhaseKind, Provenance, RalFieldMeta, RalMapSpec,
-    RalRegInstance, ScalarKind, SchedOp, SourceLang, SubComponentDecl, SvaPropertyDecl, SvccError,
-    TlmConnection, TlmPortDecl, TlmPortKind, UvmRole,
+    IrType, JoinKind, MacroCallProvenance, MethodDecl, OwnershipMode, PhaseKind, Provenance,
+    RalFieldMeta, RalMapSpec, RalRegInstance, ScalarKind, SchedOp, SourceLang, SubComponentDecl,
+    SvaPropertyDecl, SvccError, TlmConnection, TlmPortDecl, TlmPortKind, UvmRole,
 };
 use svcc_svlang::model::extract_ral_blocks;
 use svcc_svlang::model::{Design as SvModelDesign, PhaseKind as SvPhaseKind, UvmKind};
-use svcc_svlang::syntax::{Compilation, NodeId, Severity, SyntaxKind, Tree};
+use svcc_svlang::syntax::{
+    compile_source_with_macro_uses, origin_location, NodeId, Origin, Severity, SyntaxKind, Tree,
+};
 
 #[derive(Clone, Debug)]
 pub struct SvFrontend {
@@ -65,7 +67,7 @@ impl Frontend for SvFrontend {
         source: &str,
     ) -> Result<(IrModule, FrontendMetrics), SvccError> {
         let t_parse = Instant::now();
-        let comp = Compilation::from_source(filename, source);
+        let comp = compile_source_with_macro_uses(filename, source);
         let trees = comp.trees();
         if self.fail_on_syntax_error {
             let diags = comp.diagnostics();
@@ -246,6 +248,7 @@ impl Frontend for SvFrontend {
                             reset: rf.reset,
                             has_reset: rf.has_reset,
                         }),
+                        macro_use: None,
                     });
                 }
             } else if role != UvmRole::RegBlock {
@@ -284,11 +287,20 @@ impl Frontend for SvFrontend {
                         is_randc,
                         ops: FieldOps::default(),
                         ral_meta: None,
+                        macro_use: None,
                     });
                 }
             }
 
-            apply_uvm_field_macros_from_source(source, &cls.name, &mut fields);
+            let (prov_file, prov_line, prov_col, prov_end_line, prov_end_col, macro_uses) =
+                extract_class_provenance(
+                    cst_entry,
+                    filename,
+                    cls.loc.line,
+                    cls.loc.column,
+                    &cls.macros,
+                );
+            apply_uvm_field_macros_from_uses(&macro_uses, &mut fields);
 
             let mut constraints = Vec::new();
             if let Some((tree, cls_node)) = cst_entry {
@@ -315,7 +327,11 @@ impl Frontend for SvFrontend {
                 })
                 .collect();
 
-            let macros = cls.macros.iter().map(|m| m.name.clone()).collect();
+            let macros = if macro_uses.is_empty() {
+                cls.macros.iter().map(|m| m.name.clone()).collect()
+            } else {
+                macro_uses.iter().map(|m| m.name.clone()).collect()
+            };
             module.classes.push(ClassDecl {
                 name: cls.name.clone(),
                 package_or_namespace: cls.scope.clone(),
@@ -339,9 +355,13 @@ impl Frontend for SvFrontend {
                 methods,
                 provenance: Provenance {
                     source_lang: Some(SourceLang::SystemVerilogUvm),
-                    file: filename.to_string(),
-                    line: cls.loc.line,
+                    file: prov_file,
+                    line: prov_line,
+                    column: prov_col,
+                    end_line: prov_end_line,
+                    end_column: prov_end_col,
                     original_macros: macros,
+                    macro_uses,
                 },
             });
         }
@@ -1198,35 +1218,124 @@ fn extract_cst_extends(tree: &Tree, cls_node: NodeId) -> (Option<String>, Option
     ((!base.is_empty()).then_some(base), item)
 }
 
-fn apply_uvm_field_macros_from_source(source: &str, class_name: &str, fields: &mut [FieldDecl]) {
-    let marker = format!("class {class_name}");
-    let Some(start) = source.find(&marker) else {
-        return;
-    };
-    let tail = &source[start..];
-    let body = tail.split("endclass").next().unwrap_or(tail);
-    for line in body.lines() {
-        let l = line.trim();
-        if let Some(rest) = l.strip_prefix("`uvm_field_int(") {
-            if let Some(inner) = rest.strip_suffix(')') {
-                if let Some((fname, flags)) = inner.split_once(',') {
-                    let fname = fname.trim();
-                    if let Some(f) = fields.iter_mut().find(|f| f.name == fname) {
-                        if flags.contains("UVM_NOCOMPARE") {
-                            f.ops.compare = false;
-                        }
-                        if flags.contains("UVM_NOCOPY") {
-                            f.ops.copy = false;
-                        }
-                        if flags.contains("UVM_NOPRINT") {
-                            f.ops.print = false;
-                        }
-                        if flags.contains("UVM_NOPACK") {
-                            f.ops.pack = false;
-                        }
+fn extract_class_provenance(
+    cst_entry: Option<(&Tree, NodeId)>,
+    fallback_file: &str,
+    fallback_line: u32,
+    fallback_col: u32,
+    model_macros: &[svcc_svlang::model::MacroUse],
+) -> (String, u32, u32, u32, u32, Vec<MacroCallProvenance>) {
+    if let Some((tree, cls_node)) = cst_entry {
+        if let Some((first, last)) = tree.token_bounds(cls_node) {
+            let ta = &tree.tokens[first as usize];
+            let tb = &tree.tokens[last as usize];
+            let (s_file, s_line, s_col) = origin_location(tree, ta.origin);
+            let end_origin = Origin {
+                file: tb.origin.file,
+                offset: tb.origin.offset + tb.text.len() as u32,
+            };
+            let (_, e_line, e_col) = origin_location(tree, end_origin);
+            let mut uses = Vec::new();
+            if !ta.from_macro && !tb.from_macro && ta.origin.file == tb.origin.file {
+                let file_idx = ta.origin.file;
+                let start_off = ta.origin.offset;
+                let end_off = tb.origin.offset + tb.text.len() as u32;
+                for mu in &tree.macro_uses {
+                    if mu.origin.file == file_idx
+                        && mu.origin.offset >= start_off
+                        && mu.origin.offset < end_off
+                    {
+                        let (mfile, mline, mcol) = origin_location(tree, mu.origin);
+                        let (mel, mec) = match mu.call_end_origin {
+                            Some(eo) => {
+                                let (_, el, ec) = origin_location(tree, eo);
+                                (el, ec)
+                            }
+                            None => (mline, mcol),
+                        };
+                        uses.push(MacroCallProvenance {
+                            name: mu.name.to_string(),
+                            file: mfile,
+                            line: mline,
+                            column: mcol,
+                            end_line: mel,
+                            end_column: mec,
+                            args: mu.args.iter().map(|a| a.text.to_string()).collect(),
+                            defined: mu.defined,
+                        });
                     }
                 }
             }
+            return (
+                if s_file.is_empty() {
+                    fallback_file.to_string()
+                } else {
+                    s_file
+                },
+                if s_line > 0 { s_line } else { fallback_line },
+                s_col,
+                e_line,
+                e_col,
+                uses,
+            );
+        }
+    }
+    let uses = model_macros
+        .iter()
+        .map(|m| MacroCallProvenance {
+            name: m.name.clone(),
+            file: fallback_file.to_string(),
+            line: m.loc.line,
+            column: m.loc.column,
+            end_line: m.loc.line,
+            end_column: m.loc.column,
+            args: Vec::new(),
+            defined: true,
+        })
+        .collect();
+    (
+        fallback_file.to_string(),
+        fallback_line,
+        fallback_col,
+        fallback_line,
+        fallback_col,
+        uses,
+    )
+}
+
+fn apply_uvm_field_macros_from_uses(macro_uses: &[MacroCallProvenance], fields: &mut [FieldDecl]) {
+    for mu in macro_uses {
+        let Some(suffix) = mu.name.strip_prefix("uvm_field_") else {
+            continue;
+        };
+        let is_enum_macro = suffix == "enum" || suffix.ends_with("_enum");
+        let (field_idx, flag_idx) = if is_enum_macro { (1, 2) } else { (0, 1) };
+        let Some(fname) = mu
+            .args
+            .get(field_idx)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let flags = mu.args.get(flag_idx).map(String::as_str).unwrap_or("");
+        if let Some(f) = fields.iter_mut().find(|f| f.name == fname) {
+            if flags.contains("UVM_NOCOMPARE") {
+                f.ops.compare = false;
+            }
+            if flags.contains("UVM_NOCOPY") {
+                f.ops.copy = false;
+            }
+            if flags.contains("UVM_NOPRINT") {
+                f.ops.print = false;
+            }
+            if flags.contains("UVM_NOPACK") {
+                f.ops.pack = false;
+            }
+            if flags.contains("UVM_NORECORD") {
+                f.ops.record = false;
+            }
+            f.macro_use = Some(mu.clone());
         }
     }
 }
@@ -1555,5 +1664,78 @@ endclass
             }
             other => panic!("expected Fork, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extracts_structured_uvm_field_and_utils_macro_uses() {
+        let sv = r#"
+// Decoy comment: class pkt_item extends uvm_sequence_item; `uvm_field_int(tag, UVM_ALL_ON) endclass
+typedef enum bit [1:0] { MODE_A = 0, MODE_B = 1 } mode_e;
+
+class pkt_item extends uvm_sequence_item;
+  rand mode_e     mode;
+  rand bit [31:0] addr;
+  bit [15:0]      tag;
+
+  `uvm_object_utils_begin(pkt_item)
+    `uvm_field_enum(mode_e, mode, UVM_NOCOPY | UVM_NOPRINT)
+    `uvm_field_int(
+      tag,
+      UVM_ALL_ON | UVM_NOCOMPARE // ignore tag in compare
+    )
+    `uvm_field_int(addr, UVM_ALL_ON)
+  `uvm_object_utils_end
+endclass
+"#;
+        let (m, _) = SvFrontend::new()
+            .lower_str("pkt_item.sv", sv)
+            .expect("lower");
+        let cls = m.find_class("pkt_item").expect("pkt_item");
+
+        // Exact class span and structured MacroCallProvenance
+        assert_eq!(cls.provenance.file, "pkt_item.sv");
+        assert_eq!(cls.provenance.line, 5);
+        assert!(cls.provenance.column > 0);
+        assert!(cls.provenance.end_line >= 18);
+
+        assert!(cls
+            .provenance
+            .original_macros
+            .iter()
+            .any(|n| n == "uvm_object_utils_begin"));
+        assert!(cls
+            .provenance
+            .original_macros
+            .iter()
+            .any(|n| n == "uvm_field_enum"));
+
+        let utils_begin = cls
+            .provenance
+            .macro_uses
+            .iter()
+            .find(|u| u.name == "uvm_object_utils_begin")
+            .expect("uvm_object_utils_begin macro_use");
+        assert_eq!(utils_begin.args, vec!["pkt_item".to_string()]);
+        assert!(!utils_begin.defined);
+        assert_eq!(utils_begin.line, 10);
+
+        let mode_f = cls.fields.iter().find(|f| f.name == "mode").unwrap();
+        assert!(!mode_f.ops.copy);
+        assert!(!mode_f.ops.print);
+        assert!(mode_f.ops.compare);
+        let mode_mu = mode_f.macro_use.as_ref().expect("mode macro_use");
+        assert_eq!(mode_mu.name, "uvm_field_enum");
+        assert_eq!(mode_mu.line, 11);
+        assert_eq!(mode_mu.args[0], "mode_e");
+        assert_eq!(mode_mu.args[1], "mode");
+
+        let tag_f = cls.fields.iter().find(|f| f.name == "tag").unwrap();
+        assert!(!tag_f.ops.compare);
+        assert!(tag_f.ops.copy);
+        let tag_mu = tag_f.macro_use.as_ref().expect("tag macro_use");
+        assert_eq!(tag_mu.name, "uvm_field_int");
+        assert_eq!(tag_mu.line, 12);
+        assert_eq!(tag_mu.end_line, 15);
+        assert_eq!(tag_mu.args[0], "tag");
     }
 }

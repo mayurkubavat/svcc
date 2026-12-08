@@ -302,3 +302,108 @@ endclass
     .unwrap();
     assert_eq!(eq.hard_crv_verdict, SmtVerdict::EquivalentUnsat);
 }
+
+#[test]
+fn preserves_sv_macro_provenance_across_sc_emit_and_equiv_diagnostics() {
+    let sv_src = include_str!("../../../testdata/sv/apb_timer_item.sv");
+    let (mut m_sv, _) = SvFrontend::new()
+        .lower_str("apb_timer_item.sv", sv_src)
+        .expect("sv lower");
+    PassPipeline::for_target(TargetCapabilities::sc_uvm_crave_fc4sc())
+        .run_all(&mut m_sv)
+        .expect("legalize");
+
+    let cpp_out = ScEmitter::new()
+        .emit_and_verify_clang(&m_sv, &shim_dir())
+        .expect("clang++ -Werror");
+    assert!(
+        cpp_out.contains("// svcc:src apb_timer_item.sv:2:"),
+        "{cpp_out}"
+    );
+    assert!(
+        cpp_out.contains(
+            "// svcc:macro `uvm_object_utils_begin(apb_timer_item) @ apb_timer_item.sv:10:"
+        ),
+        "{cpp_out}"
+    );
+    assert!(
+        cpp_out.contains("// svcc:field_macro seq_tag `uvm_field_int(seq_tag, UVM_NOCOMPARE) @ apb_timer_item.sv:16:"),
+        "{cpp_out}"
+    );
+
+    let (mut m_sc, _) = ScFrontend::new()
+        .lower_str("apb_timer_item.hpp", &cpp_out)
+        .expect("sc lower");
+    PassPipeline::for_target(TargetCapabilities::sc_uvm_crave_fc4sc())
+        .run_all(&mut m_sc)
+        .expect("sc legalize");
+
+    let sc_cls = &m_sc.classes[0];
+    assert!(sc_cls
+        .provenance
+        .macro_uses
+        .iter()
+        .any(|u| u.name == "uvm_object_utils_begin" && u.line == 10));
+    let seq_tag = sc_cls.fields.iter().find(|f| f.name == "seq_tag").unwrap();
+    assert!(!seq_tag.ops.compare);
+    assert_eq!(
+        seq_tag
+            .macro_use
+            .as_ref()
+            .map(|u| (u.name.as_str(), u.line)),
+        Some(("uvm_field_int", 16))
+    );
+
+    let rep = prove_class_equivalence_with_enums(
+        &m_sv.classes[0],
+        &m_sv.crv_arena,
+        &m_sv.enums,
+        &m_sc.classes[0],
+        &m_sc.crv_arena,
+        &m_sc.enums,
+    )
+    .expect("equiv");
+    assert_eq!(rep.hard_crv_verdict, SmtVerdict::EquivalentUnsat);
+    assert!(
+        rep.provenance_notes
+            .iter()
+            .any(|n| n.contains("apb_timer_item.sv:2:")),
+        "{:?}",
+        rep.provenance_notes
+    );
+    assert!(
+        rep.provenance_notes
+            .iter()
+            .any(|n| n.contains("`uvm_object_utils_begin` @ apb_timer_item.sv:10:")),
+        "{:?}",
+        rep.provenance_notes
+    );
+
+    // Counterexample diagnostic carries exact SV span + macro attribution too
+    let (mut m_buggy, _) = ScFrontend::new()
+        .lower_str(
+            "apb_timer_item_buggy.hpp",
+            &cpp_out.replace("!= 0U", "== 0U"),
+        )
+        .expect("sc buggy");
+    PassPipeline::for_target(TargetCapabilities::sc_uvm_crave_fc4sc())
+        .run_all(&mut m_buggy)
+        .expect("legalize");
+    let bad_rep = prove_class_equivalence_with_enums(
+        &m_sv.classes[0],
+        &m_sv.crv_arena,
+        &m_sv.enums,
+        &m_buggy.classes[0],
+        &m_buggy.crv_arena,
+        &m_buggy.enums,
+    )
+    .expect("equiv bad");
+    assert_eq!(bad_rep.hard_crv_verdict, SmtVerdict::CounterexampleSat);
+    assert!(
+        bad_rep.provenance_notes.iter().any(|n| n.contains(
+            "equivalence diagnostic for 'apb_timer_item' originating at apb_timer_item.sv:2:"
+        )),
+        "{:?}",
+        bad_rep.provenance_notes
+    );
+}

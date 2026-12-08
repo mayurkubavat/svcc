@@ -4,10 +4,35 @@
 //! This is the only workspace crate whose manifest names an `svlang` crate. Every other crate
 //! reaches `svlang` through the items below, so an `svlang` API change is absorbed here.
 //!
+//! - [`source`]: simulator filelists (`-f`, `-F`, `-C`, `+incdir+`, `+define+`, `-timescale`, `-v`, `-y`, `+libext+`, `$VAR`).
 //! - [`syntax`]: the parse/semantic types the SV front end walks directly (re-exported).
 //! - `model` (feature `model`): the UVM/RAL design model the SV front end lifts (re-exported).
 //! - `verify_emitted_sv` (feature `lint`): parse + semantic + `svlang-lint` gate for emitted SV.
 //! - [`lower_sv_to_btor2_design`]: elaborate SV RTL into a word-level Btor2 transition system.
+
+pub mod source {
+    //! Simulator filelist parser (`-f`, `-F`, `-C`, `+incdir+`, `+define+`, `-timescale`, `-v`,
+    //! `-y`, `+libext+`, `$VAR`) re-exported from `svlang::source`.
+
+    pub use svlang::source::{
+        Diagnostic, Dialect, Env, FileList, Item, Origin, ProcessEnv, Severity, UvmRequest,
+    };
+
+    /// Compiles a resolved [`FileList`] into an [`crate::syntax::Compilation`].
+    pub fn compile_filelist(list: &FileList) -> Result<crate::syntax::Compilation, String> {
+        if list.has_errors() {
+            let errs: Vec<String> = list
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == Severity::Error)
+                .map(|d| format!("{}: {}", d.origin, d.message))
+                .collect();
+            return Err(errs.join("; "));
+        }
+        let args = list.to_compile_args();
+        crate::syntax::Compilation::from_args(&args).map_err(|e| e.to_string())
+    }
+}
 
 pub mod syntax {
     //! Parse, semantic and elaboration types used by `svcc-front-sv`.
@@ -18,14 +43,48 @@ pub mod syntax {
 
     /// Constant evaluator for parameter values found in the CST.
     pub use svlang::semantic::oracle::TypeOracle;
+    /// Structured macro invocation metadata captured by the preprocessor.
+    pub use svlang::syntax::{MacroArg, MacroUse, Options as PreprocessorOptions, Origin};
     /// Root of a parsed + semantically analyzed compilation unit.
     pub use svlang::Compilation;
+    /// Driver configuring files, filelists, defines, and include directories.
+    pub use svlang::Driver;
     /// Elaborated design, read for parameterized RTL port and signal widths.
     pub use svlang::Elaborated;
     /// Diagnostic stage and severity, used to filter front-end parse errors.
     pub use svlang::{DiagnosticStage, Severity};
     /// Lossless CST walked for constraints, covergroups, SVA and RTL bodies.
     pub use svlang::{NodeId, SyntaxKind, Tree};
+
+    /// Parses `source` as `filename` with `record_unknown_macro_uses` enabled so unexpanded
+    /// `` `uvm_field_* `` and `` `uvm_*_utils `` invocations are captured in [`Tree::macro_uses`]
+    /// with exact source spans and argument lists.
+    pub fn compile_source_with_macro_uses(filename: &str, source: &str) -> Compilation {
+        let opts = PreprocessorOptions {
+            record_unknown_macro_uses: true,
+            ..Default::default()
+        };
+        let tree = svlang::syntax::parse_source(source, filename, opts);
+        Compilation::from_trees(vec![tree])
+    }
+
+    /// Maps a preprocessor [`Origin`] to 1-based `(file_path, line, column)` in `tree`.
+    pub fn origin_location(tree: &Tree, origin: Origin) -> (String, u32, u32) {
+        let file = tree
+            .files
+            .get(origin.file as usize)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let src_len = tree
+            .sources
+            .get(origin.file as usize)
+            .map_or(0, |s| s.len());
+        let off = (origin.offset as usize).min(src_len) as u32;
+        let starts = tree.line_starts(origin.file as usize);
+        let line = starts.partition_point(|&s| s <= off).max(1);
+        let col = off - starts[line - 1] + 1;
+        (file, line as u32, col)
+    }
 }
 
 pub mod elab {
@@ -49,6 +108,14 @@ pub mod elab {
         ElabItem, ElabItemKind, ElaboratedDesign, InstanceId, PortConn, PortDir, RtlType, SymbolId,
         SymbolKind,
     };
+
+    /// Resolves a macro expansion site `(file, line)` from an elaborated [`Loc`], if any.
+    pub fn resolve_loc_expansion(files: &[String], loc: Loc) -> Option<(String, u32)> {
+        loc.expansion.map(|(fidx, line)| {
+            let f = files.get(fidx as usize).cloned().unwrap_or_default();
+            (f, line)
+        })
+    }
 }
 
 #[cfg(feature = "model")]
@@ -61,7 +128,7 @@ pub mod model {
     /// Extracts `uvm_reg` / `uvm_reg_block` maps from parsed trees.
     pub use svlang_model::ral::extract_ral_blocks;
     /// Class-level UVM design model built from a [`crate::syntax::Compilation`].
-    pub use svlang_model::{Design, PhaseKind, UvmKind};
+    pub use svlang_model::{Design, MacroUse, PhaseKind, UvmKind};
 }
 
 /// Why emitted SystemVerilog failed `verify_emitted_sv`.

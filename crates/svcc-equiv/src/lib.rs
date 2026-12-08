@@ -45,6 +45,9 @@ pub struct EquivalenceReport {
     pub smtlib2_bytes: usize,
     pub solver_time_us: u64,
     pub raw_solver_output: String,
+    /// Source span and macro call-site provenance attached to this equivalence check.
+    #[serde(default)]
+    pub provenance_notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -510,6 +513,36 @@ pub fn prove_class_equivalence_with_enums(
 
     let (cov_ok, cov_details) = verify_coverage_isomorphism(lhs_cls, rhs_cls);
 
+    let mut provenance_notes = Vec::new();
+    let lhs_span = lhs_cls.provenance.format_span();
+    if !lhs_span.is_empty() {
+        provenance_notes.push(format!("lhs source: {lhs_span}"));
+    }
+    let rhs_span = rhs_cls.provenance.format_span();
+    if !rhs_span.is_empty() {
+        provenance_notes.push(format!("rhs source: {rhs_span}"));
+    }
+    for mu in &lhs_cls.provenance.macro_uses {
+        let mspan = mu.format_span();
+        if mspan.is_empty() {
+            provenance_notes.push(format!("lhs macro `{}`", mu.name));
+        } else {
+            provenance_notes.push(format!("lhs macro `{}` @ {mspan}", mu.name));
+        }
+    }
+    for mu in &rhs_cls.provenance.macro_uses {
+        let mspan = mu.format_span();
+        if !mspan.is_empty() {
+            provenance_notes.push(format!("rhs macro `{}` @ {mspan}", mu.name));
+        }
+    }
+    if (verdict == SmtVerdict::CounterexampleSat || !cov_ok) && !lhs_span.is_empty() {
+        provenance_notes.push(format!(
+            "equivalence diagnostic for '{}' originating at {lhs_span}",
+            lhs_cls.name
+        ));
+    }
+
     Ok(EquivalenceReport {
         class_name: lhs_cls.name.clone(),
         hard_crv_verdict: verdict,
@@ -520,6 +553,7 @@ pub fn prove_class_equivalence_with_enums(
         smtlib2_bytes: smt_bytes,
         solver_time_us,
         raw_solver_output: raw_out,
+        provenance_notes,
     })
 }
 

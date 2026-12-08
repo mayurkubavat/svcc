@@ -279,3 +279,34 @@ fn a_multi_file_design_with_a_parameter_override_is_proved() {
     assert_eq!(cpp_verdict(&r), PairVerdict::ProvedInductive);
     assert!(r.generated_cpp.unwrap().states_paired >= 2);
 }
+
+#[test]
+fn macro_expanded_rtl_proof_diagnostics_include_sv_span_and_macro_origin() {
+    let sv = "`define ADD_MOD(NAME) module NAME(input logic [7:0] a, output logic [7:0] y); assign y = a + 8'd1; endmodule\n`ADD_MOD(m_mac)\n";
+    let r = prove_rtl("m_mac.sv", sv, &RtlProveOptions::default()).expect("prove_rtl");
+    assert_eq!(r.lowering.verdict, PairVerdict::ProvedInductive);
+    assert_eq!(cpp_verdict(&r), PairVerdict::ProvedInductive);
+    let cpp = r.generated_cpp.unwrap();
+    assert!(
+        cpp.notes
+            .iter()
+            .any(|n| n.contains("m_mac.sv:") && n.contains("expanded from macro at m_mac.sv:2")),
+        "{:?}",
+        cpp.notes
+    );
+
+    // Also verify mismatch diagnostics carry SV source span
+    let bad = prove_edited(AVG, |c| {
+        c.replace(
+            "sc_dt::sc_uint<8>(a.read() + b.read()) >> 1U",
+            "(a.read() + b.read()) >> 1U",
+        )
+    });
+    let bad_cpp = bad.generated_cpp.unwrap();
+    assert_eq!(bad_cpp.verdict, PairVerdict::Mismatch);
+    assert!(
+        bad_cpp.notes.iter().any(|n| n.contains("source: t.sv:1:")),
+        "{:?}",
+        bad_cpp.notes
+    );
+}

@@ -9,6 +9,7 @@ target_link_libraries(svcc_cpp_test
     sv::ir_rtl
     sv::sema
     sv::syntax
+    sv::query
     sv::base
 )
 

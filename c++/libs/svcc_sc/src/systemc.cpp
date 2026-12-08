@@ -61,6 +61,26 @@ std::string SanitizeIdent(std::string_view s) {
   return out;
 }
 
+std::string FormatSvSourceComment(const sv::syntax::SourceManager* sources, sv::SourceLoc loc) {
+  if (sources == nullptr || !loc.IsKnown()) {
+    return {};
+  }
+  const sv::SourceLoc call_loc = sources->ResolveCallSiteLoc(loc);
+  const sv::syntax::SourceFile* call_file = sources->GetFile(call_loc.file);
+  if (call_file == nullptr) {
+    return {};
+  }
+  std::string out = sv::Format("  // svcc:src {}:{}:{}", call_file->path, call_loc.line,
+                               call_loc.column > 0 ? call_loc.column : 1u);
+  if (loc.HasExpansion()) {
+    const sv::syntax::SourceFile* def_file = sources->GetFile(loc.file);
+    const std::string_view def_path =
+        (def_file != nullptr) ? std::string_view(def_file->path) : "<unknown>";
+    out += sv::Format(" (macro {}:{}:{})", def_path, loc.line, loc.column > 0 ? loc.column : 1u);
+  }
+  return out;
+}
+
 std::string FormatConstHex(const Logic4& v) {
   if (v.Width() <= 64u) {
     if (auto u = v.ToU64(); u.has_value()) {
@@ -351,7 +371,8 @@ class ScParser {
           const size_t dot = line.find('.');
           if (dot != std::string_view::npos) {
             const std::string sig(Trim(line.substr(12, dot - 12)));
-            if (auto it = val_by_var.find(sig); it != val_by_var.end() && !default_clk.has_value()) {
+            if (auto it = val_by_var.find(sig);
+                it != val_by_var.end() && !default_clk.has_value()) {
               const Edge edge =
                   (line.find(".neg()") != std::string_view::npos) ? Edge::kNegedge : Edge::kPosedge;
               default_clk = ClockSpec{.signal = nl_.ToBool(it->second), .edge = edge};
@@ -432,8 +453,7 @@ class ScParser {
                 if (auto nit = val_by_var.find(ew->second); nit != val_by_var.end()) {
                   st.next = nl_.Resize(nit->second, st.width, st.is_signed);
                 }
-                if (auto rsig = val_by_var.find(std::string(rst_cond));
-                    rsig != val_by_var.end()) {
+                if (auto rsig = val_by_var.find(std::string(rst_cond)); rsig != val_by_var.end()) {
                   if (auto rval = val_by_var.find(tw->second); rval != val_by_var.end()) {
                     st.async_reset = AsyncReset{
                         .signal = nl_.ToBool(rsig->second),
@@ -526,9 +546,8 @@ class ScParser {
       const size_t rp = rhs.rfind(')');
       if (comma != std::string_view::npos && gt != std::string_view::npos &&
           lp != std::string_view::npos && rp != std::string_view::npos) {
-        const uint32_t hi =
-            static_cast<uint32_t>(std::strtoul(std::string(rhs.substr(11, comma - 11)).c_str(),
-                                               nullptr, 10));
+        const uint32_t hi = static_cast<uint32_t>(
+            std::strtoul(std::string(rhs.substr(11, comma - 11)).c_str(), nullptr, 10));
         const uint32_t lo = static_cast<uint32_t>(
             std::strtoul(std::string(rhs.substr(comma + 1, gt - comma - 1)).c_str(), nullptr, 10));
         const std::string arg(Trim(rhs.substr(lp + 1, rp - lp - 1)));
@@ -596,10 +615,9 @@ class ScParser {
           const std::string lhs_v(Trim(inner.substr(0, op_pos)));
           const std::string rhs_v(Trim(inner.substr(op_pos + 3)));
           if (env.contains(lhs_v) && env.contains(rhs_v)) {
-            const NetOp op =
-                (divp != std::string_view::npos)
-                    ? (ty.is_signed ? NetOp::kSDiv : NetOp::kUDiv)
-                    : (ty.is_signed ? NetOp::kSMod : NetOp::kUMod);
+            const NetOp op = (divp != std::string_view::npos)
+                                 ? (ty.is_signed ? NetOp::kSDiv : NetOp::kUDiv)
+                                 : (ty.is_signed ? NetOp::kSMod : NetOp::kUMod);
             return nl_.AddOp(op, ty.width, ty.is_signed, {env.at(lhs_v), env.at(rhs_v)});
           }
         }
@@ -632,11 +650,11 @@ class ScParser {
     }
     // Binary ops
     static constexpr std::pair<std::string_view, NetOp> kBinOps[] = {
-        {" == ", NetOp::kEq},    {" != ", NetOp::kNeq},  {" <= ", NetOp::kULe},
-        {" >= ", NetOp::kUGe},   {" << ", NetOp::kShl},  {" >> ", NetOp::kLShr},
-        {" && ", NetOp::kLogAnd},{" || ", NetOp::kLogOr},{" + ", NetOp::kAdd},
-        {" - ", NetOp::kSub},    {" * ", NetOp::kMul},   {" & ", NetOp::kBitAnd},
-        {" | ", NetOp::kBitOr},  {" ^ ", NetOp::kBitXor},{" < ", NetOp::kULt},
+        {" == ", NetOp::kEq},     {" != ", NetOp::kNeq},   {" <= ", NetOp::kULe},
+        {" >= ", NetOp::kUGe},    {" << ", NetOp::kShl},   {" >> ", NetOp::kLShr},
+        {" && ", NetOp::kLogAnd}, {" || ", NetOp::kLogOr}, {" + ", NetOp::kAdd},
+        {" - ", NetOp::kSub},     {" * ", NetOp::kMul},    {" & ", NetOp::kBitAnd},
+        {" | ", NetOp::kBitOr},   {" ^ ", NetOp::kBitXor}, {" < ", NetOp::kULt},
         {" > ", NetOp::kUGt},
     };
     for (const auto& [tok, base_op] : kBinOps) {
@@ -650,11 +668,16 @@ class ScParser {
               nl_.values[la.Index()].is_signed && nl_.values[rb.Index()].is_signed;
           NetOp op = base_op;
           if (operands_signed) {
-            if (op == NetOp::kULt) op = NetOp::kSLt;
-            else if (op == NetOp::kULe) op = NetOp::kSLe;
-            else if (op == NetOp::kUGt) op = NetOp::kSGt;
-            else if (op == NetOp::kUGe) op = NetOp::kSGe;
-            else if (op == NetOp::kLShr) op = NetOp::kAShr;
+            if (op == NetOp::kULt)
+              op = NetOp::kSLt;
+            else if (op == NetOp::kULe)
+              op = NetOp::kSLe;
+            else if (op == NetOp::kUGt)
+              op = NetOp::kSGt;
+            else if (op == NetOp::kUGe)
+              op = NetOp::kSGe;
+            else if (op == NetOp::kLShr)
+              op = NetOp::kAShr;
           }
           return nl_.AddOp(op, ty.width, ty.is_signed, {la, rb});
         }
@@ -694,18 +717,25 @@ Result<std::string> EmitSystemC(const Netlist& nl, const EmitSystemCOptions& opt
   out += "static inline sc_uint<W> svcc_zext(const T& v) { return static_cast<sc_uint<W>>(v); }\n";
   out += "template <unsigned W, typename T>\n";
   out += "static inline sc_int<W> svcc_sext(const T& v) { return static_cast<sc_int<W>>(v); }\n";
-  out += "template <typename T> static inline bool svcc_redor(const T& v) { return v.or_reduce(); }\n";
-  out += "template <typename T> static inline bool svcc_redand(const T& v) { return v.and_reduce(); }\n";
-  out += "template <typename T> static inline bool svcc_redxor(const T& v) { return v.xor_reduce(); }\n";
+  out +=
+      "template <typename T> static inline bool svcc_redor(const T& v) { return v.or_reduce(); }\n";
+  out +=
+      "template <typename T> static inline bool svcc_redand(const T& v) { return v.and_reduce(); "
+      "}\n";
+  out +=
+      "template <typename T> static inline bool svcc_redxor(const T& v) { return v.xor_reduce(); "
+      "}\n";
   out += "template <typename T> static inline bool svcc_isunknown(const T&) { return false; }\n\n";
 
+  const sv::syntax::SourceManager* src_mgr = options.emit_svcc_metadata ? options.sources : nullptr;
   const std::string mod_name = SanitizeIdent(nl.top_name);
   out += "SC_MODULE(" + mod_name + ") {\n";
 
   // Ports.
   for (const TopPort& p : nl.ports) {
     const std::string_view ch = (p.dir == sv::syntax::PortDir::kInput) ? "sc_in" : "sc_out";
-    out += sv::Format("  {}<{}> {};\n", ch, ScTypeFor(p.width, p.is_signed), p.name);
+    out += sv::Format("  {}<{}> {};{}\n", ch, ScTypeFor(p.width, p.is_signed), p.name,
+                      FormatSvSourceComment(src_mgr, p.loc));
   }
   // States.
   std::vector<std::string> state_vars;
@@ -714,7 +744,8 @@ Result<std::string> EmitSystemC(const Netlist& nl, const EmitSystemCOptions& opt
     const State& st = nl.states[si];
     const std::string sv_name = sv::Format("s{}_{}", si, SanitizeIdent(st.name));
     state_vars.push_back(sv_name);
-    out += sv::Format("  sc_signal<{}> {};\n", ScTypeFor(st.width, st.is_signed), sv_name);
+    out += sv::Format("  sc_signal<{}> {};{}\n", ScTypeFor(st.width, st.is_signed), sv_name,
+                      FormatSvSourceComment(src_mgr, st.loc));
   }
   out.push_back('\n');
 
@@ -723,30 +754,37 @@ Result<std::string> EmitSystemC(const Netlist& nl, const EmitSystemCOptions& opt
   for (size_t vi = 0; vi < nl.values.size(); ++vi) {
     const ValueNode& n = nl.values[vi];
     const std::string ty = ScTypeFor(n.width, n.is_signed);
+    const std::string src_comment = FormatSvSourceComment(src_mgr, n.loc);
     switch (n.kind) {
       case ValueKind::kConst:
-        out += sv::Format("    const {} v{} = {};\n", ty, vi, FormatConstHex(n.const_val));
+        out += sv::Format("    const {} v{} = {};{}\n", ty, vi, FormatConstHex(n.const_val),
+                          src_comment);
         break;
       case ValueKind::kInput:
-        out += sv::Format("    const {} v{} = {}.read();\n", ty, vi, n.name);
+        out += sv::Format("    const {} v{} = {}.read();{}\n", ty, vi, n.name, src_comment);
         break;
       case ValueKind::kState:
-        out += sv::Format("    const {} v{} = {}.read();\n", ty, vi,
-                          state_vars[n.state_id.Index()]);
+        out += sv::Format("    const {} v{} = {}.read();{}\n", ty, vi,
+                          state_vars[n.state_id.Index()], src_comment);
         break;
       case ValueKind::kOp:
-        out += sv::Format("    const {} v{} = {};\n", ty, vi, EmitOpExprSc(nl, n));
+        out += sv::Format("    const {} v{} = {};{}\n", ty, vi, EmitOpExprSc(nl, n), src_comment);
         break;
       case ValueKind::kMemRead:
       case ValueKind::kAnySeq:
       case ValueKind::kAnyConst:
-        out += sv::Format("    const {} v{} = 0x0ULL;\n", ty, vi);
+        out += sv::Format("    const {} v{} = 0x0ULL;{}\n", ty, vi, src_comment);
         break;
     }
   }
   for (const TopPort& p : nl.ports) {
     if (p.dir == sv::syntax::PortDir::kOutput) {
-      out += sv::Format("    {}.write(v{});\n", p.name, p.value.raw);
+      const sv::SourceLoc out_loc =
+          p.loc.IsKnown() ? p.loc
+                          : (p.value.Index() < nl.values.size() ? nl.values[p.value.Index()].loc
+                                                                : sv::SourceLoc::Unknown());
+      out += sv::Format("    {}.write(v{});{}\n", p.name, p.value.raw,
+                        FormatSvSourceComment(src_mgr, out_loc));
     }
   }
   out += "  }\n\n";
@@ -756,12 +794,18 @@ Result<std::string> EmitSystemC(const Netlist& nl, const EmitSystemCOptions& opt
     out += "  void eval_seq() {\n";
     for (size_t si = 0; si < nl.states.size(); ++si) {
       const State& st = nl.states[si];
+      const sv::SourceLoc st_loc =
+          st.loc.IsKnown() ? st.loc
+                           : (st.next.Index() < nl.values.size() ? nl.values[st.next.Index()].loc
+                                                                 : sv::SourceLoc::Unknown());
+      const std::string src_comment = FormatSvSourceComment(src_mgr, st_loc);
       if (st.async_reset.has_value()) {
-        out += sv::Format("    if ({}v{}) {}.write(v{}); else {}.write(v{});\n",
+        out += sv::Format("    if ({}v{}) {}.write(v{}); else {}.write(v{});{}\n",
                           st.async_reset->active_high ? "" : "!", st.async_reset->signal.raw,
-                          state_vars[si], st.async_reset->value.raw, state_vars[si], st.next.raw);
+                          state_vars[si], st.async_reset->value.raw, state_vars[si], st.next.raw,
+                          src_comment);
       } else {
-        out += sv::Format("    {}.write(v{});\n", state_vars[si], st.next.raw);
+        out += sv::Format("    {}.write(v{});{}\n", state_vars[si], st.next.raw, src_comment);
       }
     }
     out += "  }\n\n";
@@ -833,54 +877,109 @@ Result<std::string> EmitSystemVerilog(const Netlist& nl) {
       };
       std::string expr = "1'b0";
       switch (n.op) {
-        case NetOp::kAdd: expr = sv::Format("{} + {}", arg(0), arg(1)); break;
-        case NetOp::kSub: expr = sv::Format("{} - {}", arg(0), arg(1)); break;
-        case NetOp::kMul: expr = sv::Format("{} * {}", arg(0), arg(1)); break;
+        case NetOp::kAdd:
+          expr = sv::Format("{} + {}", arg(0), arg(1));
+          break;
+        case NetOp::kSub:
+          expr = sv::Format("{} - {}", arg(0), arg(1));
+          break;
+        case NetOp::kMul:
+          expr = sv::Format("{} * {}", arg(0), arg(1));
+          break;
         case NetOp::kUDiv:
-        case NetOp::kSDiv: expr = sv::Format("{} / {}", arg(0), arg(1)); break;
+        case NetOp::kSDiv:
+          expr = sv::Format("{} / {}", arg(0), arg(1));
+          break;
         case NetOp::kUMod:
-        case NetOp::kSMod: expr = sv::Format("{} % {}", arg(0), arg(1)); break;
-        case NetOp::kBitAnd: expr = sv::Format("{} & {}", arg(0), arg(1)); break;
-        case NetOp::kBitOr: expr = sv::Format("{} | {}", arg(0), arg(1)); break;
-        case NetOp::kBitXor: expr = sv::Format("{} ^ {}", arg(0), arg(1)); break;
-        case NetOp::kBitNot: expr = sv::Format("~{}", arg(0)); break;
-        case NetOp::kShl: expr = sv::Format("{} << {}", arg(0), arg(1)); break;
-        case NetOp::kLShr: expr = sv::Format("{} >> {}", arg(0), arg(1)); break;
-        case NetOp::kAShr: expr = sv::Format("{} >>> {}", arg(0), arg(1)); break;
+        case NetOp::kSMod:
+          expr = sv::Format("{} % {}", arg(0), arg(1));
+          break;
+        case NetOp::kBitAnd:
+          expr = sv::Format("{} & {}", arg(0), arg(1));
+          break;
+        case NetOp::kBitOr:
+          expr = sv::Format("{} | {}", arg(0), arg(1));
+          break;
+        case NetOp::kBitXor:
+          expr = sv::Format("{} ^ {}", arg(0), arg(1));
+          break;
+        case NetOp::kBitNot:
+          expr = sv::Format("~{}", arg(0));
+          break;
+        case NetOp::kShl:
+          expr = sv::Format("{} << {}", arg(0), arg(1));
+          break;
+        case NetOp::kLShr:
+          expr = sv::Format("{} >> {}", arg(0), arg(1));
+          break;
+        case NetOp::kAShr:
+          expr = sv::Format("{} >>> {}", arg(0), arg(1));
+          break;
         case NetOp::kEq:
-        case NetOp::kCaseEq: expr = sv::Format("{} == {}", arg(0), arg(1)); break;
+        case NetOp::kCaseEq:
+          expr = sv::Format("{} == {}", arg(0), arg(1));
+          break;
         case NetOp::kNeq:
-        case NetOp::kCaseNeq: expr = sv::Format("{} != {}", arg(0), arg(1)); break;
+        case NetOp::kCaseNeq:
+          expr = sv::Format("{} != {}", arg(0), arg(1));
+          break;
         case NetOp::kULt:
-        case NetOp::kSLt: expr = sv::Format("{} < {}", arg(0), arg(1)); break;
+        case NetOp::kSLt:
+          expr = sv::Format("{} < {}", arg(0), arg(1));
+          break;
         case NetOp::kULe:
-        case NetOp::kSLe: expr = sv::Format("{} <= {}", arg(0), arg(1)); break;
+        case NetOp::kSLe:
+          expr = sv::Format("{} <= {}", arg(0), arg(1));
+          break;
         case NetOp::kUGt:
-        case NetOp::kSGt: expr = sv::Format("{} > {}", arg(0), arg(1)); break;
+        case NetOp::kSGt:
+          expr = sv::Format("{} > {}", arg(0), arg(1));
+          break;
         case NetOp::kUGe:
-        case NetOp::kSGe: expr = sv::Format("{} >= {}", arg(0), arg(1)); break;
-        case NetOp::kMux: expr = sv::Format("{} ? {} : {}", arg(0), arg(1), arg(2)); break;
+        case NetOp::kSGe:
+          expr = sv::Format("{} >= {}", arg(0), arg(1));
+          break;
+        case NetOp::kMux:
+          expr = sv::Format("{} ? {} : {}", arg(0), arg(1), arg(2));
+          break;
         case NetOp::kSlice:
           expr = sv::Format("{}[{}:{}]", arg(0), n.slice_hi, n.slice_lo);
           break;
         case NetOp::kConcat: {
           expr = "{";
           for (size_t i = 0; i < n.args.size(); ++i) {
-            if (i > 0) expr += ", ";
+            if (i > 0)
+              expr += ", ";
             expr += arg(i);
           }
           expr += "}";
           break;
         }
         case NetOp::kZeroExt:
-        case NetOp::kSignExt: expr = arg(0); break;
-        case NetOp::kRedOr: expr = sv::Format("|{}", arg(0)); break;
-        case NetOp::kRedAnd: expr = sv::Format("&{}", arg(0)); break;
-        case NetOp::kRedXor: expr = sv::Format("^{}", arg(0)); break;
-        case NetOp::kLogNot: expr = sv::Format("!{}", arg(0)); break;
-        case NetOp::kLogAnd: expr = sv::Format("{} && {}", arg(0), arg(1)); break;
-        case NetOp::kLogOr: expr = sv::Format("{} || {}", arg(0), arg(1)); break;
-        case NetOp::kIsUnknown: expr = "1'b0"; break;
+        case NetOp::kSignExt:
+          expr = arg(0);
+          break;
+        case NetOp::kRedOr:
+          expr = sv::Format("|{}", arg(0));
+          break;
+        case NetOp::kRedAnd:
+          expr = sv::Format("&{}", arg(0));
+          break;
+        case NetOp::kRedXor:
+          expr = sv::Format("^{}", arg(0));
+          break;
+        case NetOp::kLogNot:
+          expr = sv::Format("!{}", arg(0));
+          break;
+        case NetOp::kLogAnd:
+          expr = sv::Format("{} && {}", arg(0), arg(1));
+          break;
+        case NetOp::kLogOr:
+          expr = sv::Format("{} || {}", arg(0), arg(1));
+          break;
+        case NetOp::kIsUnknown:
+          expr = "1'b0";
+          break;
       }
       out += sv::Format("  assign v{} = {};\n", vi, expr);
     }

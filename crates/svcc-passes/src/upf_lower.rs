@@ -511,6 +511,8 @@ fn expose_signal_in_top(
             )],
             merged_from: 1,
             line: 0,
+            column: 0,
+            macro_expansion: None,
         });
     }
 
@@ -1686,6 +1688,8 @@ pub fn lower_design_with_upf(
                 body: child_obs_comb,
                 merged_from: 1,
                 line: 0,
+                column: 0,
+                macro_expansion: None,
             });
         }
 
@@ -2127,6 +2131,8 @@ pub fn lower_design_with_upf(
             body: pwr_comb_stmts,
             merged_from: 1,
             line: 0,
+            column: 0,
+            macro_expansion: None,
         });
     }
     if !pwr_seq_stmts.is_empty() {
@@ -2144,6 +2150,8 @@ pub fn lower_design_with_upf(
                 body: pwr_seq_stmts,
                 merged_from: 1,
                 line: 0,
+                column: 0,
+                macro_expansion: None,
             });
         }
     }

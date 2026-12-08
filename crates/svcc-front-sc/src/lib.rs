@@ -14,9 +14,9 @@ use svcc_ir::{
     BinKind, ClassDecl, ClockingDecl, ConstraintBlock, ConstraintClause, CovBin, CovergroupDecl,
     CoverpointDecl, CrossDecl, CrvArena, CrvBinaryOp, CrvExpr, CrvUnaryOp, DistItem,
     DistWeightKind, EnumDecl, ExprId, FieldDecl, FieldOps, Frontend, FrontendMetrics, InsideElem,
-    IrModule, IrType, JoinKind, MethodDecl, OwnershipMode, PhaseKind, Provenance, RalFieldMeta,
-    RalMapSpec, RalRegInstance, ScalarKind, SchedOp, SourceLang, SubComponentDecl, SvaPropertyDecl,
-    SvccError, TlmConnection, TlmPortDecl, TlmPortKind, UvmRole,
+    IrModule, IrType, JoinKind, MacroCallProvenance, MethodDecl, OwnershipMode, PhaseKind,
+    Provenance, RalFieldMeta, RalMapSpec, RalRegInstance, ScalarKind, SchedOp, SourceLang,
+    SubComponentDecl, SvaPropertyDecl, SvccError, TlmConnection, TlmPortDecl, TlmPortKind, UvmRole,
 };
 
 pub trait CppAstExtractor: Send + Sync {
@@ -104,7 +104,7 @@ impl CppAstExtractor for StructuralCppExtractor {
         let mut standalone_cgs = Vec::new();
         let mut cg_owners: Vec<(Option<String>, CovergroupDecl)> = Vec::new();
 
-        for (line_no, cls_hdr, body) in scan_cpp_classes(source) {
+        for (line_no, cls_hdr, body, cls_macros) in scan_cpp_classes(source) {
             let (name, base) = parse_class_header(&cls_hdr);
             if name.starts_with("svcc_clocking_")
                 || name.starts_with("svcc_sva_")
@@ -126,6 +126,7 @@ impl CppAstExtractor for StructuralCppExtractor {
                 role,
                 item_type,
                 &body,
+                cls_macros,
                 &enum_widths,
                 &mut module.crv_arena,
             )?;
@@ -282,11 +283,71 @@ fn extract_cpp_sva_observers(src: &str) -> Vec<SvaPropertyDecl> {
     out
 }
 
-fn scan_cpp_classes(src: &str) -> Vec<(u32, String, String)> {
+fn parse_macro_provenance_comment(rest: &str) -> Option<MacroCallProvenance> {
+    let (call_part, span_part) = match rest.rsplit_once(" @ ") {
+        Some((c, s)) => (c.trim(), Some(s.trim())),
+        None => (rest.trim(), None),
+    };
+    let raw_call = call_part.strip_prefix('`').unwrap_or(call_part);
+    let (name, args) = if let (Some(lp), Some(rp)) = (raw_call.find('('), raw_call.rfind(')')) {
+        let nm = raw_call[..lp].trim().to_string();
+        let arg_str = &raw_call[lp + 1..rp];
+        let args = if arg_str.trim().is_empty() {
+            Vec::new()
+        } else {
+            arg_str.split(',').map(|a| a.trim().to_string()).collect()
+        };
+        (nm, args)
+    } else {
+        (raw_call.to_string(), Vec::new())
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let (file, line, column, end_line, end_column) =
+        span_part.and_then(parse_span_str).unwrap_or_default();
+    Some(MacroCallProvenance {
+        name,
+        file,
+        line,
+        column,
+        end_line,
+        end_column,
+        args,
+        defined: false,
+    })
+}
+
+fn parse_span_str(s: &str) -> Option<(String, u32, u32, u32, u32)> {
+    let (start_s, end_s) = match s.split_once('-') {
+        Some((a, b)) => (a, Some(b)),
+        None => (s, None),
+    };
+    let parts: Vec<&str> = start_s.rsplitn(3, ':').collect();
+    if parts.len() == 3 {
+        let col = parts[0].parse::<u32>().ok()?;
+        let line = parts[1].parse::<u32>().ok()?;
+        let file = parts[2].to_string();
+        let (end_line, end_col) = end_s
+            .and_then(|e| e.split_once(':'))
+            .and_then(|(el, ec)| Some((el.parse::<u32>().ok()?, ec.parse::<u32>().ok()?)))
+            .unwrap_or((line, col));
+        Some((file, line, col, end_line, end_col))
+    } else if parts.len() == 2 {
+        let line = parts[0].parse::<u32>().ok()?;
+        let file = parts[1].to_string();
+        Some((file, line, 0, line, 0))
+    } else {
+        None
+    }
+}
+
+fn scan_cpp_classes(src: &str) -> Vec<(u32, String, String, Vec<MacroCallProvenance>)> {
     let mut out = Vec::new();
     let bytes = src.as_bytes();
     let mut i = 0;
     let mut line: u32 = 1;
+    let mut pending_macros: Vec<MacroCallProvenance> = Vec::new();
 
     while i < bytes.len() {
         if bytes[i] == b'\n' {
@@ -294,9 +355,22 @@ fn scan_cpp_classes(src: &str) -> Vec<(u32, String, String)> {
             i += 1;
             continue;
         }
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
         if src[i..].starts_with("//") {
+            let c_start = i;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
+            }
+            let comment = src[c_start..i].trim();
+            if let Some(rest) = comment.strip_prefix("// svcc:macro ") {
+                if let Some(mu) = parse_macro_provenance_comment(rest) {
+                    pending_macros.push(mu);
+                }
+            } else if !comment.starts_with("// svcc:src ") {
+                pending_macros.clear();
             }
             continue;
         }
@@ -329,10 +403,12 @@ fn scan_cpp_classes(src: &str) -> Vec<(u32, String, String)> {
                 }
                 let body_end = i.saturating_sub(1);
                 let body = src[body_start..body_end].to_string();
-                out.push((start_line, hdr, body));
+                let cls_macros = std::mem::take(&mut pending_macros);
+                out.push((start_line, hdr, body, cls_macros));
                 continue;
             }
         }
+        pending_macros.clear();
         i += 1;
     }
     out
@@ -403,6 +479,7 @@ fn parse_sc_uvm_class(
     role: UvmRole,
     item_type: Option<String>,
     body: &str,
+    cls_macros: Vec<MacroCallProvenance>,
     enum_widths: &HashMap<String, u32>,
     arena: &mut CrvArena,
 ) -> Result<ClassDecl, SvccError> {
@@ -415,11 +492,20 @@ fn parse_sc_uvm_class(
     let mut ral_ptr_types: HashMap<String, String> = HashMap::new();
     let mut next_is_randc: Option<String> = None;
     let mut next_enum_field: Option<(String, String)> = None;
+    let mut next_field_macro: Option<(String, MacroCallProvenance)> = None;
     let mut sv_signedness = false;
     let mut has_copy_ctor = false;
 
     for raw_line in body.lines() {
         let trimmed_raw = raw_line.trim();
+        if let Some(rest) = trimmed_raw.strip_prefix("// svcc:field_macro ") {
+            if let Some((fnm, mrest)) = rest.split_once(' ') {
+                if let Some(mu) = parse_macro_provenance_comment(mrest) {
+                    next_field_macro = Some((fnm.trim().to_string(), mu));
+                }
+            }
+            continue;
+        }
         if let Some(rest) = trimmed_raw.strip_prefix("// svcc:nocompare ") {
             if let Some(f) = fields.iter_mut().find(|f| f.name == rest.trim()) {
                 f.ops.compare = false;
@@ -534,12 +620,22 @@ fn parse_sc_uvm_class(
                         next_enum_field = None;
                     }
                 }
+                if let Some((fm_name, _)) = &next_field_macro {
+                    if fm_name == &f.name {
+                        f.macro_use = next_field_macro.take().map(|(_, mu)| mu);
+                    }
+                }
                 fields.push(f);
                 continue;
             }
         }
 
-        if let Some(f) = parse_plain_cpp_member(line, enum_widths) {
+        if let Some(mut f) = parse_plain_cpp_member(line, enum_widths) {
+            if let Some((fm_name, _)) = &next_field_macro {
+                if fm_name == &f.name {
+                    f.macro_use = next_field_macro.take().map(|(_, mu)| mu);
+                }
+            }
             fields.push(f);
             continue;
         }
@@ -595,6 +691,7 @@ fn parse_sc_uvm_class(
 
     let methods = extract_cpp_sched_methods(body, role);
 
+    let original_macros = cls_macros.iter().map(|m| m.name.clone()).collect();
     Ok(ClassDecl {
         name,
         package_or_namespace: String::new(),
@@ -618,7 +715,11 @@ fn parse_sc_uvm_class(
             source_lang: Some(SourceLang::SystemCUvm),
             file: filename.to_string(),
             line: line_no,
-            original_macros: Vec::new(),
+            column: 0,
+            end_line: 0,
+            end_column: 0,
+            original_macros,
+            macro_uses: cls_macros,
         },
     })
 }
@@ -843,6 +944,7 @@ fn parse_crv_variable_decl(line: &str, enum_widths: &HashMap<String, u32>) -> Op
         is_randc: false,
         ops: FieldOps::default(),
         ral_meta: None,
+        macro_use: None,
     })
 }
 
@@ -890,6 +992,7 @@ fn parse_plain_cpp_member(line: &str, enum_widths: &HashMap<String, u32>) -> Opt
         is_randc: false,
         ops: FieldOps::default(),
         ral_meta: None,
+        macro_use: None,
     })
 }
 

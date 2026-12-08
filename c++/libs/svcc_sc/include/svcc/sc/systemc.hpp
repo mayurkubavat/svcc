@@ -18,18 +18,23 @@
 #include "sv/base/error.hpp"
 #include "sv/ir_rtl/netlist.hpp"
 #include "sv/syntax/ast.hpp"
+#include "sv/syntax/source.hpp"
 
 namespace svcc::sc {
 
 struct EmitSystemCOptions {
   bool include_systemc_header = true;
   bool emit_svcc_metadata = true;  ///< Embed deterministic port/state comments for read-back.
+  const sv::syntax::SourceManager* sources =
+      nullptr;  ///< Optional SourceManager for SV file:line:col & macro call-site comments.
 };
 
 struct EmitUvmOptions {
   bool include_uvm_headers = true;
   bool emit_crave = true;  ///< Map `rand`/`randc` + `constraint` to Accellera CRAVE.
   bool emit_fc4sc = true;  ///< Map `covergroup`/`coverpoint`/`cross` to FC4SC.
+  const sv::syntax::SourceManager* sources =
+      nullptr;  ///< Optional SourceManager for SV file:line:col & macro call-site comments.
 };
 
 /// Emits a deterministic, compilable IEEE 1666-2023 SystemC `SC_MODULE` header

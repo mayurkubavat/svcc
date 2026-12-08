@@ -579,6 +579,8 @@ fn lift_module(src: &ModSrc, known: &HashMap<String, PortMap>) -> Result<Module,
         instances: Vec::new(),
         file: String::new(),
         line: 0,
+        column: 0,
+        macro_expansion: None,
     };
     for s in &src.sigs {
         let ty = cty_ty(s.ty);
@@ -867,6 +869,8 @@ fn lift_module(src: &ModSrc, known: &HashMap<String, PortMap>) -> Result<Module,
             body: stmts,
             merged_from: 1,
             line: 0,
+            column: 0,
+            macro_expansion: None,
         });
     }
     for (name, _) in &src.methods {
@@ -996,6 +1000,8 @@ fn lift_module(src: &ModSrc, known: &HashMap<String, PortMap>) -> Result<Module,
         body: vec![assign_sig(UB_PORT, conv(any, Ty::BIT), false)],
         merged_from: 1,
         line: 0,
+        column: 0,
+        macro_expansion: None,
     });
     Ok(m)
 }
@@ -1246,6 +1252,8 @@ pub fn lift_c2rtl_function(code: &str, out_port: &str) -> Result<Design, SvccErr
         ],
         merged_from: 1,
         line: 0,
+        column: 0,
+        macro_expansion: None,
     };
     let _ = funcs;
     Ok(Design {
@@ -1260,6 +1268,8 @@ pub fn lift_c2rtl_function(code: &str, out_port: &str) -> Result<Design, SvccErr
             instances: Vec::new(),
             file: String::new(),
             line: 0,
+            column: 0,
+            macro_expansion: None,
         }],
         tops: vec![name],
         notes: Vec::new(),
