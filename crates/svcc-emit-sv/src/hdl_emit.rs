@@ -14,12 +14,12 @@
 //!   reads outside a vector or array yield 0, writes outside are dropped;
 //! - locals start at 0 on every activation of a process or function.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use svcc_ir::hdl::{
-    BinOp, CaseArm, Design, Dir, Expr, Function, LocalVar, LvBase, Lval, Module, Pat, ProcKind,
-    Process, Stmt, Ty, UnOp,
+    BinOp, CaseArm, Design, Dir, Edge, Expr, Function, LocalVar, LvBase, Lval, Module, Pat,
+    ProcKind, Process, Stmt, Ty, UnOp,
 };
 use svcc_ir::SvccError;
 
@@ -34,6 +34,7 @@ pub fn emit_hdl_design_sv(design: &Design, prefix: &str) -> Result<String, SvccE
     );
     let mut errs = Vec::new();
     for m in &design.modules {
+        let comb_bit_drivers = collect_comb_bit_drivers(m);
         let mut em = Em {
             m,
             prefix,
@@ -42,6 +43,8 @@ pub fn emit_hdl_design_sv(design: &Design, prefix: &str) -> Result<String, SvccE
             ntemp: 0,
             taken: BTreeSet::new(),
             ret: None,
+            in_comb: false,
+            comb_bit_drivers,
         };
         em.module(&mut out);
         errs.extend(em.errs);
@@ -102,6 +105,9 @@ struct Em<'a> {
     ntemp: u32,
     taken: BTreeSet<String>,
     ret: Option<RetCtx>,
+    in_comb: bool,
+    /// Unconditional single-driver combinational 1-bit signals (`sig -> rhs`).
+    comb_bit_drivers: BTreeMap<String, &'a Expr>,
 }
 
 impl<'a> Em<'a> {
@@ -328,18 +334,18 @@ impl<'a> Em<'a> {
             self.err(format!("process '{}' contains a return", p.name));
         }
         let is_seq = matches!(p.kind, ProcKind::Seq { .. });
-        if !is_seq && has_nonblocking_sig(&p.body) {
-            self.err(format!(
-                "combinational process '{}' uses a nonblocking assignment",
-                p.name
-            ));
-        }
+        let prev_in_comb = self.in_comb;
+        self.in_comb = !is_seq;
         // An edge-triggered block with an asynchronous control must keep the shape
         // `if (ctrl) ... else ...` at its top. Start values of locals, and constant
         // assignments to locals that precede the `if`, go into both branches.
         let mut body = String::new();
         let mut split: Option<(String, String, String)> = None;
-        let multi_edge = matches!(&p.kind, ProcKind::Seq { edges } if edges.len() > 1);
+        let edges_slice: &[Edge] = match &p.kind {
+            ProcKind::Seq { edges } => edges.as_slice(),
+            ProcKind::Comb => &[],
+        };
+        let multi_edge = edges_slice.len() > 1;
         let (lead, rest) = match p.body.iter().position(|s| !is_const_local_assign(s)) {
             Some(k) => p.body.split_at(k),
             None => (&p.body[..], &p.body[..0]),
@@ -349,8 +355,11 @@ impl<'a> Em<'a> {
                 cond,
                 then_s,
                 else_s,
-            }] if multi_edge && plain_ctrl(cond).is_some() => {
-                let c = plain_ctrl(cond).unwrap_or_default();
+            }] if multi_edge
+                && plain_ctrl_for_edges(cond, edges_slice, &self.comb_bit_drivers).is_some() =>
+            {
+                let c = plain_ctrl_for_edges(cond, edges_slice, &self.comb_bit_drivers)
+                    .unwrap_or_default();
                 let mut t = String::new();
                 let mut e = String::new();
                 self.stmts(&mut t, lead, "      ");
@@ -359,7 +368,85 @@ impl<'a> Em<'a> {
                 self.stmts(&mut e, else_s, "      ");
                 split = Some((c, t, e));
             }
-            _ => self.stmts(&mut body, &p.body, "    "),
+            // Clock-gated async-reset pattern:
+            //   `if (en | ctrl) { if (ctrl) reset_s else data_s }`
+            // is algebraically identical to:
+            //   `if (ctrl) reset_s else if (en) data_s`
+            // and exposes the async reset at the top level for `svlang::netlist`.
+            [Stmt::If {
+                cond:
+                    Expr::Binary {
+                        op: BinOp::BitOr | BinOp::LogOr,
+                        lhs: gate_en,
+                        rhs: outer_ctrl,
+                        ..
+                    },
+                then_s: inner_then,
+                else_s: outer_else,
+            }] if multi_edge && outer_else.is_empty() => {
+                let mut inner_slice = inner_then.as_slice();
+                while let [Stmt::Block { body: b, .. }] = inner_slice {
+                    inner_slice = b.as_slice();
+                }
+                if let [Stmt::If {
+                    cond: inner_ctrl,
+                    then_s: rst_s,
+                    else_s: dat_s,
+                }] = inner_slice
+                {
+                    if let (Some(c1), Some(c2)) = (
+                        plain_ctrl_for_edges(inner_ctrl, edges_slice, &self.comb_bit_drivers),
+                        plain_ctrl_for_edges(outer_ctrl, edges_slice, &self.comb_bit_drivers),
+                    ) {
+                        if c1 == c2 {
+                            let mut t = String::new();
+                            let mut e = String::new();
+                            self.stmts(&mut t, lead, "      ");
+                            self.stmts(&mut t, rst_s, "      ");
+                            self.stmts(&mut e, lead, "      ");
+                            let gated_data = Stmt::If {
+                                cond: (**gate_en).clone(),
+                                then_s: dat_s.clone(),
+                                else_s: Vec::new(),
+                            };
+                            self.stmts(&mut e, &[gated_data], "      ");
+                            split = Some((c1, t, e));
+                        }
+                    }
+                }
+                if split.is_none() {
+                    self.stmts(&mut body, &p.body, "    ");
+                }
+            }
+            _ => {
+                // Merged multi-slice async-reset process pattern:
+                //   <local-only lead>; { if (ctrl) T1 else E1 }; { if (ctrl) T2 else E2 }; ...; <tail>
+                // Distributing pure local lead and trailing commits into both branches of a single
+                // top-level `if (ctrl) ... else ...` preserves exact two-state semantics when
+                // every `if` shares the same pure async-reset condition `ctrl`.
+                if multi_edge {
+                    if let Some(m) =
+                        try_merge_async_reset_ifs(&p.body, edges_slice, &self.comb_bit_drivers)
+                    {
+                        let mut t = String::new();
+                        let mut e = String::new();
+                        self.stmts(&mut t, m.lead, "      ");
+                        for ts in m.then_all {
+                            self.stmts(&mut t, ts, "      ");
+                        }
+                        self.stmts(&mut t, m.tail, "      ");
+                        self.stmts(&mut e, m.lead, "      ");
+                        for es in m.else_all {
+                            self.stmts(&mut e, es, "      ");
+                        }
+                        self.stmts(&mut e, m.tail, "      ");
+                        split = Some((m.ctrl, t, e));
+                    }
+                }
+                if split.is_none() {
+                    self.stmts(&mut body, &p.body, "    ");
+                }
+            }
         }
 
         let head = match &p.kind {
@@ -410,6 +497,7 @@ impl<'a> Em<'a> {
             }
         }
         out.push_str("  end\n");
+        self.in_comb = prev_in_comb;
     }
 
     // ------------------------------------------------------------------
@@ -442,7 +530,7 @@ impl<'a> Em<'a> {
                 lhs,
                 rhs,
                 nonblocking,
-            } => self.assign(out, lhs, rhs, *nonblocking, ind),
+            } => self.assign(out, lhs, rhs, *nonblocking && !self.in_comb, ind),
             Stmt::If {
                 cond,
                 then_s,
@@ -995,6 +1083,222 @@ fn resize(v: &str, from: Ty, w: u32) -> String {
     }
 }
 
+/// Collects 1-bit signals unconditionally driven by a single combinational process.
+fn collect_comb_bit_drivers(m: &Module) -> BTreeMap<String, &Expr> {
+    let mut write_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for p in &m.processes {
+        count_sig_writes(&p.body, &mut write_counts);
+    }
+    let mut out = BTreeMap::new();
+    for p in &m.processes {
+        if !matches!(p.kind, ProcKind::Comb) {
+            continue;
+        }
+        if let [Stmt::Assign {
+            lhs:
+                Lval {
+                    base: LvBase::Sig { name, ty },
+                    sel: None,
+                },
+            rhs,
+            nonblocking: false,
+        }] = p.body.as_slice()
+        {
+            if ty.w == 1 && write_counts.get(name).copied().unwrap_or(0) == 1 {
+                out.insert(name.clone(), rhs);
+            }
+        }
+    }
+    out
+}
+
+fn count_sig_writes(ss: &[Stmt], counts: &mut BTreeMap<String, usize>) {
+    for s in ss {
+        match s {
+            Stmt::Assign { lhs, .. } => {
+                if let LvBase::Sig { name, .. } = &lhs.base {
+                    *counts.entry(name.clone()).or_insert(0) += 1;
+                }
+            }
+            Stmt::If { then_s, else_s, .. } => {
+                count_sig_writes(then_s, counts);
+                count_sig_writes(else_s, counts);
+            }
+            Stmt::Case { arms, default, .. } => {
+                for a in arms {
+                    count_sig_writes(&a.body, counts);
+                }
+                if let Some(d) = default {
+                    count_sig_writes(d, counts);
+                }
+            }
+            Stmt::For { body, .. } | Stmt::Block { body, .. } => count_sig_writes(body, counts),
+            Stmt::Return(_) => {}
+        }
+    }
+}
+
+fn strip_bit_wrappers(mut e: &Expr) -> &Expr {
+    loop {
+        match e {
+            Expr::Resize { arg, ty } | Expr::Cast { arg, ty } if ty.w == 1 => e = arg,
+            Expr::Unary {
+                op: UnOp::RedOr,
+                arg,
+                ..
+            } => e = arg,
+            _ => return e,
+        }
+    }
+}
+
+/// Like [`plain_ctrl`], also matching a 1-bit combinational edge-driver alias (e.g.
+/// `edge_L32_1 = ctl[4]` when the sensitivity list triggers on `negedge edge_L32_1` and the
+/// `if` condition tests `!ctl[4]`).
+fn plain_ctrl_for_edges(
+    e: &Expr,
+    edges: &[Edge],
+    comb_drivers: &BTreeMap<String, &Expr>,
+) -> Option<String> {
+    if let Some(c) = plain_ctrl(e) {
+        let sig = c.strip_prefix('!').unwrap_or(&c);
+        if edges.iter().any(|ed| ed.sig == sig) {
+            return Some(c);
+        }
+    }
+    let (inner, negated) = match e {
+        Expr::Unary {
+            op: UnOp::LogNot | UnOp::BitNot,
+            arg,
+            ..
+        } => (strip_bit_wrappers(arg), true),
+        Expr::Binary {
+            op: BinOp::Eq,
+            lhs,
+            rhs,
+            ..
+        } if rhs.as_u64() == Some(0) => (strip_bit_wrappers(lhs), true),
+        Expr::Binary {
+            op: BinOp::Ne,
+            lhs,
+            rhs,
+            ..
+        } if rhs.as_u64() == Some(0) => (strip_bit_wrappers(lhs), false),
+        Expr::Binary {
+            op: BinOp::Eq,
+            lhs,
+            rhs,
+            ..
+        } if rhs.as_u64() == Some(1) => (strip_bit_wrappers(lhs), false),
+        _ => (strip_bit_wrappers(e), false),
+    };
+    for ed in edges {
+        if let Some(drv) = comb_drivers.get(&ed.sig) {
+            if strip_bit_wrappers(drv) == inner {
+                return Some(if negated {
+                    format!("!{}", ed.sig)
+                } else {
+                    ed.sig.clone()
+                });
+            }
+        }
+    }
+    plain_ctrl(e)
+}
+
+fn unwrap_single_if(mut s: &Stmt) -> Option<(&Expr, &[Stmt], &[Stmt])> {
+    loop {
+        match s {
+            Stmt::If {
+                cond,
+                then_s,
+                else_s,
+            } => return Some((cond, then_s.as_slice(), else_s.as_slice())),
+            Stmt::Block { locals, body } if locals.is_empty() && body.len() == 1 => {
+                s = &body[0];
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn is_local_assign(s: &Stmt) -> bool {
+    matches!(
+        s,
+        Stmt::Assign {
+            lhs: Lval {
+                base: LvBase::Local { .. },
+                ..
+            },
+            nonblocking: false,
+            ..
+        }
+    )
+}
+
+struct MergedAsyncReset<'a> {
+    ctrl: String,
+    lead: &'a [Stmt],
+    then_all: Vec<&'a [Stmt]>,
+    else_all: Vec<&'a [Stmt]>,
+    tail: &'a [Stmt],
+}
+
+fn try_merge_async_reset_ifs<'a>(
+    body: &'a [Stmt],
+    edges: &[Edge],
+    comb_drivers: &BTreeMap<String, &Expr>,
+) -> Option<MergedAsyncReset<'a>> {
+    let lead_end = body
+        .iter()
+        .position(|s| !is_local_assign(s))
+        .unwrap_or(body.len());
+    let rest = &body[lead_end..];
+    if rest.is_empty() {
+        return None;
+    }
+    let mut ctrl: Option<String> = None;
+    let mut then_all = Vec::new();
+    let mut else_all = Vec::new();
+    let mut idx = 0;
+    while idx < rest.len() {
+        let Some((cond, then_s, else_s)) = unwrap_single_if(&rest[idx]) else {
+            break;
+        };
+        let Some(c) = plain_ctrl_for_edges(cond, edges, comb_drivers) else {
+            break;
+        };
+        if let Some(prev) = &ctrl {
+            if prev != &c {
+                return None;
+            }
+        } else {
+            ctrl = Some(c);
+        }
+        then_all.push(then_s);
+        else_all.push(else_s);
+        idx += 1;
+    }
+    let ctrl = ctrl?;
+    let tail = &rest[idx..];
+    // Tail may only contain direct assignments (e.g. `halves <= halves_n` after merged slices).
+    if !tail.iter().all(|s| matches!(s, Stmt::Assign { .. })) {
+        return None;
+    }
+    // Must match at least one edge signal with its polarity.
+    let sig = ctrl.strip_prefix('!').unwrap_or(&ctrl);
+    if !edges.iter().any(|ed| ed.sig == sig) {
+        return None;
+    }
+    Some(MergedAsyncReset {
+        ctrl,
+        lead: &body[..lead_end],
+        then_all,
+        else_all,
+        tail,
+    })
+}
+
 /// `r`, `!r` or `~r` for a 1-bit signal `r`: the only condition shapes a netlist accepts for
 /// an asynchronous control.
 fn plain_ctrl(e: &Expr) -> Option<String> {
@@ -1002,6 +1306,11 @@ fn plain_ctrl(e: &Expr) -> Option<String> {
         match e {
             Expr::Sig { name, ty } if ty.w == 1 => Some(name),
             Expr::Resize { arg, ty } | Expr::Cast { arg, ty } if ty.w == 1 => sig(arg),
+            Expr::Unary {
+                op: UnOp::RedOr,
+                arg,
+                ..
+            } => sig(arg),
             _ => None,
         }
     }
@@ -1083,23 +1392,5 @@ fn contains_return(ss: &[Stmt]) -> bool {
         Stmt::For { body, .. } => contains_return(body),
         Stmt::Block { body, .. } => contains_return(body),
         Stmt::Assign { .. } => false,
-    })
-}
-
-fn has_nonblocking_sig(ss: &[Stmt]) -> bool {
-    ss.iter().any(|s| match s {
-        Stmt::Assign {
-            lhs, nonblocking, ..
-        } => *nonblocking && !matches!(lhs.base, LvBase::Local { .. }),
-        Stmt::If { then_s, else_s, .. } => {
-            has_nonblocking_sig(then_s) || has_nonblocking_sig(else_s)
-        }
-        Stmt::Case { arms, default, .. } => {
-            arms.iter().any(|a| has_nonblocking_sig(&a.body))
-                || default.as_ref().is_some_and(|d| has_nonblocking_sig(d))
-        }
-        Stmt::For { body, .. } => has_nonblocking_sig(body),
-        Stmt::Block { body, .. } => has_nonblocking_sig(body),
-        Stmt::Return(_) => false,
     })
 }

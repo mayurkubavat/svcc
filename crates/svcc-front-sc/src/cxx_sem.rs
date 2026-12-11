@@ -773,6 +773,47 @@ impl<'a> Body<'a> {
                     ub,
                 ))
             }
+            Ast::RepeatIife {
+                elem,
+                ret_ty,
+                count,
+                elem_w,
+            } => {
+                let (ret_w, ret_s) = match *ret_ty {
+                    CTy::Sc { w, s } | CTy::Big { w, s } => (w, s),
+                    _ => return err("replication lambda return type must be sc_uint/sc_biguint"),
+                };
+                if ret_s || elem_w.checked_mul(*count) != Some(ret_w) {
+                    return err("replication lambda width does not match count * element width");
+                }
+                let v = self.expr(elem)?;
+                let elem_e = if *elem_w == 1 {
+                    truth(v.e)
+                } else {
+                    let vw = match v.ct {
+                        CT::Sc { w, .. } | CT::Big { w, .. } | CT::BigSub { w } => w,
+                        _ => return err(
+                            "multi-bit replication lambda element must be an sc_uint/sc_big value",
+                        ),
+                    };
+                    if vw != *elem_w {
+                        return err(format!(
+                            "replication lambda element width {vw} does not match range width {elem_w}"
+                        ));
+                    }
+                    conv(v.e, Ty::unsigned(*elem_w))
+                };
+                let ty = Ty::unsigned(self.need_width(ret_w)?);
+                Ok(Self::val(
+                    Expr::Repl {
+                        count: *count,
+                        arg: Box::new(elem_e),
+                        ty,
+                    },
+                    (*ret_ty).into(),
+                    v.ub,
+                ))
+            }
             Ast::Call(name, args) => self.call(name, args),
             Ast::Method(obj, name, args) => self.method(obj, name, args),
             Ast::Index(obj, idx) => {

@@ -640,6 +640,33 @@ fn parse_sc_uvm_class(
             continue;
         }
 
+        if let Some(idx) = line.find("_reg_field.configure(") {
+            let fname = line[..idx].trim();
+            let rest = &line[idx + "_reg_field.configure(".len()..];
+            if let Some(inner) = rest.strip_suffix(");") {
+                let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+                if parts.len() >= 4 {
+                    let width = parts[1].parse::<u32>().unwrap_or(1);
+                    let lsb = parts[2].parse::<u32>().unwrap_or(0);
+                    let access = parts[3].trim_matches('"').to_string();
+                    let volatile = parts.get(4).is_some_and(|s| *s == "true");
+                    let reset = parts.get(5).and_then(|s| parse_cpp_u64(s)).unwrap_or(0);
+                    let has_reset = parts.get(6).is_some_and(|s| *s == "true");
+                    if let Some(f) = fields.iter_mut().find(|f| f.name == fname) {
+                        f.ty = IrType::bitvec(width, false);
+                        f.ral_meta = Some(RalFieldMeta {
+                            lsb,
+                            width,
+                            access,
+                            volatile,
+                            reset,
+                            has_reset,
+                        });
+                    }
+                }
+            }
+        }
+
         if let Some(rest) = line.strip_prefix("bind_field(") {
             if let Some(inner) = rest.strip_suffix(");") {
                 let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
@@ -698,6 +725,9 @@ fn parse_sc_uvm_class(
         role,
         base_class: (!base.is_empty()).then_some(base),
         item_type,
+        type_params: Vec::new(),
+        implements: Vec::new(),
+        registered_callbacks: Vec::new(),
         ownership: OwnershipMode::ScValueCopy,
         sv_signedness,
         needs_value_copy_ctor: has_copy_ctor || fields.iter().any(|f| f.is_rand),
@@ -728,7 +758,24 @@ fn parse_cpp_tlm_port(line: &str) -> Option<TlmPortDecl> {
     let kinds = [
         ("uvm::uvm_analysis_port<", TlmPortKind::AnalysisPort),
         ("uvm::uvm_analysis_export<", TlmPortKind::AnalysisExport),
+        ("uvm::uvm_tlm_analysis_fifo<", TlmPortKind::AnalysisFifo),
         ("uvm::uvm_seq_item_pull_port<", TlmPortKind::SeqItemPullPort),
+        (
+            "tlm_utils::simple_initiator_socket<",
+            TlmPortKind::Tlm2InitiatorSocket,
+        ),
+        (
+            "tlm_utils::simple_target_socket<",
+            TlmPortKind::Tlm2TargetSocket,
+        ),
+        (
+            "uvm::uvm_tlm_b_initiator_socket<",
+            TlmPortKind::Tlm2InitiatorSocket,
+        ),
+        (
+            "uvm::uvm_tlm_b_target_socket<",
+            TlmPortKind::Tlm2TargetSocket,
+        ),
     ];
     for (pfx, kind) in kinds {
         if let Some(rest) = line.strip_prefix(pfx) {
@@ -780,6 +827,9 @@ fn extract_cpp_sched_methods(body: &str, role: UvmRole) -> Vec<MethodDecl> {
                 },
                 is_task: role.is_component() || role == UvmRole::Sequence,
                 is_virtual: true,
+                is_pure_virtual: false,
+                return_type: None,
+                params: Vec::new(),
                 body_ops: ops,
             });
         }
@@ -1278,6 +1328,68 @@ fn parse_crave_expr(raw: &str, arena: &mut CrvArena) -> Result<ExprId, SvccError
 
 fn parse_crave_dist_chain(chain: &str, arena: &mut CrvArena) -> Result<Vec<DistItem>, SvccError> {
     let mut items = Vec::new();
+    let trimmed = chain.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("crave::make_distribution(")
+        .or_else(|| trimmed.strip_prefix("make_distribution("))
+    {
+        if let Some(args_s) = inner.strip_suffix(')') {
+            for entry in split_top_level_commas(args_s) {
+                let e = entry.trim();
+                let (is_split, after_fn) = if let Some(r) = e
+                    .strip_prefix("crave::dist_per_range")
+                    .or_else(|| e.strip_prefix("dist_per_range"))
+                {
+                    (true, r)
+                } else if let Some(r) = e
+                    .strip_prefix("crave::dist_per_value")
+                    .or_else(|| e.strip_prefix("dist_per_value"))
+                {
+                    (false, r)
+                } else {
+                    continue;
+                };
+                let Some(lp) = after_fn.find('(') else {
+                    continue;
+                };
+                let Some(rp) = after_fn.rfind(')') else {
+                    continue;
+                };
+                let args = split_top_level_commas(&after_fn[lp + 1..rp]);
+                match args.as_slice() {
+                    [val_s, w_s] => {
+                        let v = parse_crave_expr(val_s, arena)?;
+                        let w = parse_cpp_u64(w_s).unwrap_or(1) as u32;
+                        items.push(DistItem {
+                            elem: InsideElem::Single(v),
+                            kind: if is_split {
+                                DistWeightKind::SplitRange
+                            } else {
+                                DistWeightKind::PerValue
+                            },
+                            weight: w,
+                        });
+                    }
+                    [lo_s, hi_s, w_s] => {
+                        let low = parse_crave_expr(lo_s, arena)?;
+                        let high = parse_crave_expr(hi_s, arena)?;
+                        let w = parse_cpp_u64(w_s).unwrap_or(1) as u32;
+                        items.push(DistItem {
+                            elem: InsideElem::Range { low, high },
+                            kind: if is_split {
+                                DistWeightKind::SplitRange
+                            } else {
+                                DistWeightKind::PerValue
+                            },
+                            weight: w,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(items);
+        }
+    }
     let mut rem = chain;
     while let Some(dot) = rem.find(".add") {
         let after = &rem[dot + 1..];

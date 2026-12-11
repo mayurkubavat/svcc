@@ -224,18 +224,31 @@ pub struct Btor2Design {
     pub outputs: Vec<(String, String)>,
     /// Model steps per clock cycle (2 when the design uses both edges of its clock).
     pub steps_per_cycle: u32,
+    /// Declared root clocks `(input_name, half_period, phase)` when multi-clock/computed-clock
+    /// modelling was needed.
+    pub clocks: Vec<(String, u32, u32)>,
 }
 
 /// Parses `sv_source`, lowers module `top` to an `svlang` netlist with default settings,
-/// compiles its properties, and writes it as a word-level Btor2 transition system. A design
-/// on both edges of its one clock is accepted (two model steps per clock cycle).
+/// compiles its properties, and writes it as a word-level Btor2 transition system.
 pub fn lower_sv_to_btor2_design(
     sv_source: &str,
     filename: &str,
     top: &str,
 ) -> Result<Btor2Design, Btor2Error> {
     let tree = svlang::syntax::parse_source(sv_source, filename, Default::default());
-    lower_trees_to_btor2_design(&[tree], top, &[])
+    lower_trees_to_btor2_design(&[tree], top, &[], &[])
+}
+
+/// Like [`lower_sv_to_btor2_design`], with explicit declared clock waveforms `(input, half_period, phase)`.
+pub fn lower_sv_to_btor2_design_with_clocks(
+    sv_source: &str,
+    filename: &str,
+    top: &str,
+    clocks: &[(String, u32, u32)],
+) -> Result<Btor2Design, Btor2Error> {
+    let tree = svlang::syntax::parse_source(sv_source, filename, Default::default());
+    lower_trees_to_btor2_design(&[tree], top, &[], clocks)
 }
 
 /// As [`lower_sv_to_btor2_design`], for a multi-file design given as command-line style
@@ -247,13 +260,67 @@ pub fn lower_sv_args_to_btor2_design(
 ) -> Result<Btor2Design, Btor2Error> {
     let comp = svlang::Compilation::from_args(args)
         .map_err(|e| Btor2Error::Netlist(vec![e.to_string()]))?;
-    lower_trees_to_btor2_design(comp.trees(), top, comp.params())
+    lower_trees_to_btor2_design(comp.trees(), top, comp.params(), &[])
+}
+
+fn collect_root_clock_inputs(nl: &svlang::netlist::Netlist) -> Vec<String> {
+    use std::collections::{BTreeSet, VecDeque};
+    use svlang::netlist::{ValueId, ValueKind};
+
+    let mut queue: VecDeque<ValueId> = VecDeque::new();
+    let mut visited: BTreeSet<u32> = BTreeSet::new();
+    let mut input_indices: BTreeSet<usize> = BTreeSet::new();
+
+    for s in &nl.states {
+        if let Some(c) = s.clock {
+            queue.push_back(c.signal);
+        }
+    }
+    for m in &nl.memories {
+        for w in &m.writes {
+            if let Some(c) = w.clock {
+                queue.push_back(c.signal);
+            }
+        }
+    }
+    while let Some(vid) = queue.pop_front() {
+        if !visited.insert(vid.0) {
+            continue;
+        }
+        match &nl.value(vid).kind {
+            ValueKind::Input(idx) => {
+                if nl.inputs[*idx].width == 1 {
+                    input_indices.insert(*idx);
+                }
+            }
+            ValueKind::Op { args, .. } => {
+                for &a in args {
+                    queue.push_back(a);
+                }
+            }
+            ValueKind::StateOut(sid) => {
+                let st = &nl.states[sid.0 as usize];
+                if let Some(c) = st.clock {
+                    queue.push_back(c.signal);
+                }
+                if let Some(le) = st.latch_enable {
+                    queue.push_back(le);
+                }
+            }
+            _ => {}
+        }
+    }
+    input_indices
+        .into_iter()
+        .map(|i| nl.inputs[i].name.clone())
+        .collect()
 }
 
 fn lower_trees_to_btor2_design(
     trees: &[svlang::syntax::Tree],
     top: &str,
     params: &[(String, String)],
+    explicit_clocks: &[(String, u32, u32)],
 ) -> Result<Btor2Design, Btor2Error> {
     use svlang::netlist::{lower_trees, LowerConfig, LowerOutcome, TraceSignal, ValueKind};
 
@@ -303,11 +370,47 @@ fn lower_trees_to_btor2_design(
     let mut opts = svlang::btor2::Options::default();
     opts.both_edges = true;
     opts.trace_outputs = true;
-    let model =
-        svlang::btor2::write(&netlist, &opts).map_err(|e| Btor2Error::Write(format!("{e:?}")))?;
+    opts.clocks = explicit_clocks
+        .iter()
+        .map(|(input, half_period, phase)| svlang::btor2::Clock {
+            input: input.clone(),
+            half_period: *half_period,
+            phase: *phase,
+        })
+        .collect();
+
+    let (model, used_clocks) = match svlang::btor2::write(&netlist, &opts) {
+        Ok(m) => (m, explicit_clocks.to_vec()),
+        Err(svlang::btor2::Fail::Rejected(_)) if explicit_clocks.is_empty() => {
+            let roots = collect_root_clock_inputs(&netlist);
+            if roots.is_empty() {
+                return Err(Btor2Error::Write(
+                    "multi-clock design has no identifiable top-level clock input".into(),
+                ));
+            }
+            let auto_clocks: Vec<(String, u32, u32)> = roots
+                .into_iter()
+                .enumerate()
+                .map(|(idx, name)| (name, (idx as u32) + 1, 0))
+                .collect();
+            opts.clocks = auto_clocks
+                .iter()
+                .map(|(input, half_period, phase)| svlang::btor2::Clock {
+                    input: input.clone(),
+                    half_period: *half_period,
+                    phase: *phase,
+                })
+                .collect();
+            let m = svlang::btor2::write(&netlist, &opts)
+                .map_err(|e| Btor2Error::Write(format!("{e:?}")))?;
+            (m, auto_clocks)
+        }
+        Err(e) => return Err(Btor2Error::Write(format!("{e:?}"))),
+    };
     Ok(Btor2Design {
         btor2: model.btor2,
         outputs,
         steps_per_cycle: model.steps_per_cycle,
+        clocks: used_clocks,
     })
 }

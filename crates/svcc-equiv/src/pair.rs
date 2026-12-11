@@ -364,13 +364,17 @@ impl Model {
 
     /// Name of a state without the top prefix: the key states are paired by.
     pub(crate) fn state_key(&self, name: &str) -> String {
-        match name
+        let stripped = match name
             .strip_prefix(self.top.as_str())
             .and_then(|r| r.strip_prefix('.'))
         {
-            Some(r) => r.to_string(),
-            None => name.to_string(),
-        }
+            Some(r) => r,
+            None => name,
+        };
+        stripped
+            .strip_prefix("svcc__wrap_inner.")
+            .unwrap_or(stripped)
+            .to_string()
     }
 
     pub(crate) fn states(&self) -> Vec<(u32, Sort, String)> {
@@ -411,7 +415,7 @@ pub(crate) fn is_x_input(name: &str) -> bool {
 }
 
 fn is_flag_state(name: &str) -> bool {
-    name.contains("svcc__ub")
+    name.contains("svcc__ub") || name.contains("svcc__phase_align")
 }
 
 pub(crate) struct Side<'a> {
@@ -992,6 +996,79 @@ pub fn prove_btor2_pair(
             }
             SmtVerdict::EquivalentUnsat => {
                 if idx + 1 == depths.len() {
+                    // Base case holds for 0..k; when 1-step name-paired induction did not close
+                    // (e.g. clock-gating rewrite changing state encoding), try sound k-induction
+                    // over miter outputs + base-verified paired states.
+                    if opts.latency == 0 && !unpaired.is_empty() && k >= 3 {
+                        // Candidate invariant pairs: all real paired states (excluding auto-numbered
+                        // `svlang_{reg,data,clk}_*` helpers whose numbering diverges when one side
+                        // rewrites computed clocks) whose initial values agree.
+                        let is_numbered_helper = |key: &str| {
+                            key.contains("svlang_reg_")
+                                || key.contains("svlang_data_")
+                                || key.contains("svlang_clk_")
+                        };
+                        let init_agree_pairs: Vec<(u32, u32, Sort, String)> = pairs
+                            .iter()
+                            .filter(|(a, b, _, key)| {
+                                !is_numbered_helper(key)
+                                    && match (spec_init.get(a), imp_init.get(b)) {
+                                        (Some(x), Some(y)) => x == y,
+                                        (Some(x), None) | (None, Some(x)) => is_zero_term(x),
+                                        (None, None) => true,
+                                    }
+                            })
+                            .cloned()
+                            .collect();
+                        let clock_pairs: Vec<(u32, u32, Sort, String)> = init_agree_pairs
+                            .iter()
+                            .filter(|(_, _, _, key)| {
+                                key.contains("clock_phase") || key.contains("svlang_wave_")
+                            })
+                            .cloned()
+                            .collect();
+                        let pair_sets: [&[(u32, u32, Sort, String)]; 2] =
+                            [&init_agree_pairs, &clock_pairs];
+                        'kind: for inv_pairs in pair_sets {
+                            for kind_k in [2u32, 3u32, 4u32] {
+                                if kind_k + 1 > k {
+                                    break;
+                                }
+                                // Soundness requires proving the strengthened invariant on 0..kind_k
+                                // from the initial state as well as the inductive step.
+                                if !inv_pairs.is_empty() {
+                                    let Ok(bq) = build_kinduction_base_query(
+                                        &spec, &imp, outputs, opts, kind_k, &spec_init, &imp_init,
+                                        inv_pairs,
+                                    ) else {
+                                        continue 'kind;
+                                    };
+                                    let (bv, _, bus, _) = solve(&bq);
+                                    report.solver_time_us += bus;
+                                    if bv != SmtVerdict::EquivalentUnsat {
+                                        continue 'kind;
+                                    }
+                                }
+                                if let Ok(kq) = build_kinduction_query(
+                                    &spec, &imp, outputs, opts, kind_k, &ss, &is, inv_pairs,
+                                ) {
+                                    let (kv, _, kus, kbytes) = solve(&kq);
+                                    report.solver_time_us += kus;
+                                    report.smtlib2_bytes = kbytes;
+                                    if kv == SmtVerdict::EquivalentUnsat {
+                                        report.verdict = PairVerdict::ProvedInductive;
+                                        report.bound_steps = kind_k + 1;
+                                        notes.push(format!(
+                                            "proved for all runs by {kind_k}-induction on miter outputs ({} paired invariant states)",
+                                            inv_pairs.len()
+                                        ));
+                                        report.notes = notes;
+                                        return Ok(report);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     report.verdict = PairVerdict::BoundedNoDifference;
                     report.notes = notes;
                     return Ok(report);
@@ -1007,6 +1084,215 @@ pub fn prove_btor2_pair(
     }
     report.notes = notes;
     Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_kinduction_base_query(
+    spec: &Model,
+    imp: &Model,
+    outputs: &[String],
+    opts: &PairOptions,
+    k: u32,
+    spec0: &BTreeMap<u32, String>,
+    imp0: &BTreeMap<u32, String>,
+    inv_pairs: &[(u32, u32, Sort, String)],
+) -> Result<Query, SvccError> {
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_AUFBV)\n");
+    if opts.timeout_ms > 0 {
+        let _ = writeln!(smt, "(set-option :timeout {})", opts.timeout_ms);
+    }
+    let hold: BTreeMap<String, u64> = opts.hold.iter().cloned().collect();
+    let mut ports: BTreeMap<String, Sort> = BTreeMap::new();
+    for m in [spec, imp] {
+        for (sort, node) in m.nodes.values() {
+            if let Node::Input { name } = node {
+                if let Some(p) = m.port(name) {
+                    ports.insert(p.to_string(), *sort);
+                }
+            }
+        }
+    }
+    let s = Side { m: spec, tag: 's' };
+    let i = Side { m: imp, tag: 'i' };
+    let mut bad = Vec::new();
+    for step in 0..k {
+        for (p, sort) in &ports {
+            if !hold.contains_key(p) {
+                let _ = writeln!(smt, "(declare-const |in{step}_{p}| {})", sort.smt());
+            }
+        }
+        s.define_step(&mut smt, step, spec0, &hold)?;
+        i.define_step(&mut smt, step, imp0, &hold)?;
+        for o in outputs {
+            let rs = spec.output_ref(o).ok_or_else(|| {
+                SvccError::new(STAGE, format!("specification has no output '{o}'"))
+            })?;
+            let ri = imp.output_ref(o).ok_or_else(|| {
+                SvccError::new(STAGE, format!("implementation has no output '{o}'"))
+            })?;
+            let (a, b) = (s.r(rs, step)?, i.r(ri, step)?);
+            bad.push(format!("(distinct {a} {b})"));
+        }
+        for (a, b, _, _) in inv_pairs {
+            bad.push(format!("(distinct s{step}_{a} i{step}_{b})"));
+        }
+        if let Some(f) = &opts.imp_flag {
+            if let Some(r) = imp.output_ref(f) {
+                let t = i.r(r, step)?;
+                bad.push(format!("(distinct {t} (_ bv0 {}))", imp.width(r)?));
+            }
+        }
+        if let Some(f) = &opts.spec_flag {
+            if let Some(r) = spec.output_ref(f) {
+                let t = s.r(r, step)?;
+                bad.push(format!("(distinct {t} (_ bv0 {}))", spec.width(r)?));
+            }
+        }
+    }
+    if bad.is_empty() {
+        smt.push_str("(assert false)\n");
+    } else {
+        let _ = writeln!(smt, "(assert (or {}))", bad.join("\n  "));
+    }
+    smt.push_str("(check-sat)\n");
+    Ok(Query {
+        smt,
+        watch: Vec::new(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_kinduction_query(
+    spec: &Model,
+    imp: &Model,
+    outputs: &[String],
+    opts: &PairOptions,
+    k: u32,
+    ss: &[(u32, Sort, String)],
+    is: &[(u32, Sort, String)],
+    inv_pairs: &[(u32, u32, Sort, String)],
+) -> Result<Query, SvccError> {
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_AUFBV)\n");
+    if opts.timeout_ms > 0 {
+        let _ = writeln!(smt, "(set-option :timeout {})", opts.timeout_ms);
+    }
+    let hold: BTreeMap<String, u64> = opts.hold.iter().cloned().collect();
+
+    // Strengthened k-induction invariant: paired states in `inv_pairs` are equal at steps 0..k
+    // (verified from init by `build_kinduction_base_query`) and proved equal again at step k;
+    // all unpaired states start completely unconstrained at step 0.
+    let mut s0 = BTreeMap::new();
+    let mut i0 = BTreeMap::new();
+    for (idx, (a, b, sort, _)) in inv_pairs.iter().enumerate() {
+        let _ = writeln!(smt, "(declare-const kp_{idx} {})", sort.smt());
+        s0.insert(*a, format!("kp_{idx}"));
+        i0.insert(*b, format!("kp_{idx}"));
+    }
+    for (tag, list, map) in [('s', ss, &mut s0), ('i', is, &mut i0)] {
+        for (id, sort, name) in list {
+            if map.contains_key(id) || is_flag_state(name) {
+                continue;
+            }
+            let _ = writeln!(smt, "(declare-const kany_{tag}{id} {})", sort.smt());
+            map.insert(*id, format!("kany_{tag}{id}"));
+        }
+    }
+
+    let mut ports: BTreeMap<String, Sort> = BTreeMap::new();
+    for m in [spec, imp] {
+        for (sort, node) in m.nodes.values() {
+            if let Node::Input { name } = node {
+                if let Some(p) = m.port(name) {
+                    ports.insert(p.to_string(), *sort);
+                }
+            }
+        }
+    }
+    let s = Side { m: spec, tag: 's' };
+    let i = Side { m: imp, tag: 'i' };
+    let total_steps = k + 1;
+    for step in 0..total_steps {
+        for (p, sort) in &ports {
+            if !hold.contains_key(p) {
+                let _ = writeln!(smt, "(declare-const |in{step}_{p}| {})", sort.smt());
+            }
+        }
+        s.define_step(&mut smt, step, &s0, &hold)?;
+        i.define_step(&mut smt, step, &i0, &hold)?;
+    }
+
+    // Inductive hypothesis: for steps 0..k, all outputs agree, paired invariant states agree,
+    // and flags stay 0.
+    for step in 0..k {
+        for o in outputs {
+            let rs = spec.output_ref(o).ok_or_else(|| {
+                SvccError::new(STAGE, format!("specification has no output '{o}'"))
+            })?;
+            let ri = imp.output_ref(o).ok_or_else(|| {
+                SvccError::new(STAGE, format!("implementation has no output '{o}'"))
+            })?;
+            let (a, b) = (s.r(rs, step)?, i.r(ri, step)?);
+            let _ = writeln!(smt, "(assert (= {a} {b}))");
+        }
+        if step > 0 {
+            for (a, b, _, _) in inv_pairs {
+                let _ = writeln!(smt, "(assert (= s{step}_{a} i{step}_{b}))");
+            }
+        }
+        if let Some(f) = &opts.imp_flag {
+            if let Some(r) = imp.output_ref(f) {
+                let t = i.r(r, step)?;
+                let _ = writeln!(smt, "(assert (= {t} (_ bv0 {})))", imp.width(r)?);
+            }
+        }
+        if let Some(f) = &opts.spec_flag {
+            if let Some(r) = spec.output_ref(f) {
+                let t = s.r(r, step)?;
+                let _ = writeln!(smt, "(assert (= {t} (_ bv0 {})))", spec.width(r)?);
+            }
+        }
+    }
+
+    // Negated conclusion at step k: some output differs, a paired invariant state differs,
+    // or a flag fires.
+    let mut bad = Vec::new();
+    for o in outputs {
+        let rs = spec
+            .output_ref(o)
+            .ok_or_else(|| SvccError::new(STAGE, format!("specification has no output '{o}'")))?;
+        let ri = imp
+            .output_ref(o)
+            .ok_or_else(|| SvccError::new(STAGE, format!("implementation has no output '{o}'")))?;
+        let (a, b) = (s.r(rs, k)?, i.r(ri, k)?);
+        bad.push(format!("(distinct {a} {b})"));
+    }
+    for (a, b, _, _) in inv_pairs {
+        bad.push(format!("(distinct s{k}_{a} i{k}_{b})"));
+    }
+    if let Some(f) = &opts.imp_flag {
+        if let Some(r) = imp.output_ref(f) {
+            let t = i.r(r, k)?;
+            bad.push(format!("(distinct {t} (_ bv0 {}))", imp.width(r)?));
+        }
+    }
+    if let Some(f) = &opts.spec_flag {
+        if let Some(r) = spec.output_ref(f) {
+            let t = s.r(r, k)?;
+            bad.push(format!("(distinct {t} (_ bv0 {}))", spec.width(r)?));
+        }
+    }
+    if bad.is_empty() {
+        smt.push_str("(assert false)\n");
+    } else {
+        let _ = writeln!(smt, "(assert (or {}))", bad.join("\n  "));
+    }
+    smt.push_str("(check-sat)\n");
+    Ok(Query {
+        smt,
+        watch: Vec::new(),
+    })
 }
 
 fn is_zero_term(t: &str) -> bool {

@@ -235,6 +235,8 @@ fn emit_sv_class(out: &mut String, cls: &ClassDecl, arena: &CrvArena) -> Result<
         UvmRole::Subscriber => format!("uvm_subscriber #({item_ty})"),
         UvmRole::Test => "uvm_test".to_string(),
         UvmRole::Component => "uvm_component".to_string(),
+        UvmRole::Callback => "uvm_callback".to_string(),
+        UvmRole::InterfaceClass => String::new(),
         UvmRole::Object | UvmRole::PlainClass => "uvm_object".to_string(),
     };
 
@@ -253,8 +255,15 @@ fn emit_sv_class(out: &mut String, cls: &ClassDecl, arena: &CrvArena) -> Result<
         let pty = match port.kind {
             TlmPortKind::AnalysisPort => format!("uvm_analysis_port #({})", port.item_type),
             TlmPortKind::AnalysisExport => format!("uvm_analysis_export #({})", port.item_type),
+            TlmPortKind::AnalysisFifo => format!("uvm_tlm_analysis_fifo #({})", port.item_type),
             TlmPortKind::SeqItemPullPort => {
                 format!("uvm_seq_item_pull_port #({})", port.item_type)
+            }
+            TlmPortKind::Tlm2InitiatorSocket => {
+                format!("uvm_tlm_b_initiator_socket #({})", port.item_type)
+            }
+            TlmPortKind::Tlm2TargetSocket => {
+                format!("uvm_tlm_b_target_socket #({})", port.item_type)
             }
         };
         let _ = writeln!(out, "  {} {};", pty, port.name);
@@ -529,6 +538,126 @@ fn emit_sv_sched_ops(out: &mut String, ops: &[SchedOp], indent: &str) {
                 emit_sv_sched_ops(out, body, &format!("{indent}  "));
                 let _ = writeln!(out, "{indent}end");
             }
+            SchedOp::RaiseObjection { phase, .. } => {
+                let _ = writeln!(out, "{indent}{phase}.raise_objection(this);");
+            }
+            SchedOp::DropObjection { phase, .. } => {
+                let _ = writeln!(out, "{indent}{phase}.drop_objection(this);");
+            }
+            SchedOp::SetDrainTimeNs { phase, ns } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{phase}.phase_done.set_drain_time(this, {ns}ns);"
+                );
+            }
+            SchedOp::ConfigDbSet {
+                value_type,
+                inst_path,
+                field,
+                value_expr,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}uvm_config_db#({value_type})::set(this, \"{inst_path}\", \"{field}\", {value_expr});"
+                );
+            }
+            SchedOp::ConfigDbGet {
+                value_type,
+                inst_path,
+                field,
+                target_var,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}void'(uvm_config_db#({value_type})::get(this, \"{inst_path}\", \"{field}\", {target_var}));"
+                );
+            }
+            SchedOp::FactoryTypeOverride {
+                orig_type,
+                override_type,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}set_type_override_by_type({orig_type}::get_type(), {override_type}::get_type());"
+                );
+            }
+            SchedOp::FactoryInstOverride {
+                orig_type,
+                override_type,
+                inst_path,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}set_inst_override_by_type(\"{inst_path}\", {orig_type}::get_type(), {override_type}::get_type());"
+                );
+            }
+            SchedOp::StartSequence { seq_var, seqr_expr } => {
+                let _ = writeln!(out, "{indent}{seq_var}.start({seqr_expr});");
+            }
+            SchedOp::GetNextItem { item_var } => {
+                let _ = writeln!(out, "{indent}seq_item_port.get_next_item({item_var});");
+            }
+            SchedOp::ItemDone => {
+                let _ = writeln!(out, "{indent}seq_item_port.item_done();");
+            }
+            SchedOp::CreateObject {
+                target_var,
+                class_name,
+                inst_name,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{target_var} = {class_name}::type_id::create(\"{inst_name}\");"
+                );
+            }
+            SchedOp::DoCallbacks {
+                host_type,
+                cb_type,
+                method_call,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}`uvm_do_callbacks({host_type}, {cb_type}, {method_call})"
+                );
+            }
+            SchedOp::Tlm2BTransport {
+                socket,
+                payload,
+                delay_ns,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{socket}.b_transport({payload}, {delay_ns}ns);"
+                );
+            }
+            SchedOp::Tlm2NbTransportFw {
+                socket,
+                payload,
+                phase,
+                delay_ns,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{socket}.nb_transport_fw({payload}, {phase}, {delay_ns}ns);"
+                );
+            }
+            SchedOp::Tlm2InvalidateDmi {
+                socket,
+                start_addr,
+                end_addr,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{socket}.invalidate_direct_mem_ptr(64'h{start_addr:X}, 64'h{end_addr:X});"
+                );
+            }
+            SchedOp::Return { expr } => {
+                if let Some(e) = expr {
+                    let _ = writeln!(out, "{indent}return {e};");
+                } else {
+                    let _ = writeln!(out, "{indent}return;");
+                }
+            }
             SchedOp::Assign {
                 lhs,
                 rhs,
@@ -617,6 +746,12 @@ pub fn format_sv_type(ty: &IrType) -> String {
         ScalarKind::Real => "real".into(),
         ScalarKind::Enum(ename) => ename.clone(),
         ScalarKind::ClassRef(c) => c.clone(),
+        ScalarKind::StructRef(s) => s.clone(),
+        ScalarKind::DynamicArray(inner) => format!("{}[]", format_sv_type(inner)),
+        ScalarKind::Queue(inner) => format!("{}[$]", format_sv_type(inner)),
+        ScalarKind::AssocArray { key, val } => {
+            format!("{}[{}]", format_sv_type(val), format_sv_type(key))
+        }
         ScalarKind::LogicVector => {
             let s = if ty.signed { " signed" } else { "" };
             if ty.width == 1 {

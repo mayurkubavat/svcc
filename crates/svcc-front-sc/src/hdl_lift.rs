@@ -463,6 +463,7 @@ fn split_copies<'a>(
     }
     let mut hi = body.len();
     let mut closed = BTreeSet::new();
+    let mut partial_closed: HashMap<String, BTreeSet<u64>> = HashMap::new();
     while hi > lo {
         match &body[hi - 1] {
             SAst::Write {
@@ -473,6 +474,24 @@ fn split_copies<'a>(
                 .any(|c| !c.array && c.sig == *s && c.local == *l) =>
             {
                 closed.insert(l.clone());
+                hi -= 1;
+            }
+            SAst::Write {
+                target: Ast::Index(arr, ti),
+                value: Ast::Index(loc, vi),
+            } if matches!(
+                (arr.as_ref(), loc.as_ref(), ti.as_ref(), vi.as_ref()),
+                (
+                    Ast::Id(s),
+                    Ast::Id(l),
+                    Ast::Num { v: i1, .. },
+                    Ast::Num { v: i2, .. }
+                ) if i1 == i2 && cands.iter().any(|c| c.array && c.sig == *s && c.local == *l)
+            ) =>
+            {
+                if let (Ast::Id(l), Ast::Num { v: idx, .. }) = (loc.as_ref(), ti.as_ref()) {
+                    partial_closed.entry(l.clone()).or_default().insert(*idx);
+                }
                 hi -= 1;
             }
             other => {
@@ -500,13 +519,53 @@ fn split_copies<'a>(
     }
     for c in &cands {
         if !closed.contains(&c.local) {
-            return err(format!(
-                "local '{}' copies signal '{}' but is not written back at the end of the method",
-                c.local, c.sig
-            ));
+            let partial_ok = partial_closed.get(&c.local).is_some_and(|allowed| {
+                !allowed.is_empty() && all_local_writes_in_indices(&body[lo..hi], &c.local, allowed)
+            });
+            if !partial_ok {
+                return err(format!(
+                    "local '{}' copies signal '{}' but is not written back at the end of the method",
+                    c.local, c.sig
+                ));
+            }
         }
     }
     Ok((cands, &body[lo..hi]))
+}
+
+fn all_local_writes_in_indices(stmts: &[SAst], local: &str, allowed: &BTreeSet<u64>) -> bool {
+    for st in stmts {
+        match st {
+            SAst::Assign { lhs, .. } if !lhs_write_in_indices(lhs, local, allowed) => return false,
+            SAst::Block(inner) if !all_local_writes_in_indices(inner, local, allowed) => {
+                return false;
+            }
+            SAst::If { then_s, else_s, .. }
+                if !all_local_writes_in_indices(then_s, local, allowed)
+                    || !all_local_writes_in_indices(else_s, local, allowed) =>
+            {
+                return false;
+            }
+            SAst::For { body, .. } if !all_local_writes_in_indices(body, local, allowed) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn lhs_write_in_indices(lhs: &Ast, local: &str, allowed: &BTreeSet<u64>) -> bool {
+    match lhs {
+        Ast::Id(id) if id == local => false,
+        Ast::Index(arr, idx) => match (arr.as_ref(), idx.as_ref()) {
+            (Ast::Id(id), Ast::Num { v: n, .. }) if id == local => allowed.contains(n),
+            (Ast::Id(id), _) if id == local => false,
+            _ => lhs_write_in_indices(arr, local, allowed),
+        },
+        Ast::Method(obj, _, _) => lhs_write_in_indices(obj, local, allowed),
+        _ => true,
+    }
 }
 
 fn local(name: &str, ty: Ty) -> Expr {

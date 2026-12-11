@@ -12,9 +12,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use svcc_ir::{
     BackendEmitter, BinKind, ClassDecl, ClockingDecl, CovergroupDecl, CrvArena, CrvBinaryOp,
-    CrvExpr, CrvUnaryOp, DistWeightKind, EnumDecl, ExprId, FieldDecl, InsideElem, IrModule, IrType,
-    JoinKind, ScalarKind, SchedOp, SvaPropertyDecl, SvccError, TargetCapabilities, TlmPortKind,
-    UvmRole,
+    CrvExpr, CrvUnaryOp, DistWeightKind, DpiDecl, EnumDecl, ExprId, FieldDecl, InsideElem,
+    IrModule, IrType, JoinKind, PhaseKind, ScalarKind, SchedOp, StructDecl, SvaPropertyDecl,
+    SvccError, TargetCapabilities, TlmPortKind, UvmRole,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -113,27 +113,62 @@ impl BackendEmitter for ScEmitter {
         out.push_str("#include <array>\n");
         out.push_str("#include <atomic>\n");
         out.push_str("#include <cstdint>\n");
+        out.push_str("#include <deque>\n");
+        out.push_str("#include <map>\n");
         out.push_str("#include <memory>\n");
         out.push_str("#include <set>\n");
         out.push_str("#include <sstream>\n");
         out.push_str("#include <string>\n");
         out.push_str("#include <vector>\n");
         out.push_str("#include <systemc>\n");
+        let has_tlm2 = module.classes.iter().any(|c| {
+            c.tlm_ports.iter().any(|p| {
+                matches!(
+                    p.kind,
+                    TlmPortKind::Tlm2InitiatorSocket | TlmPortKind::Tlm2TargetSocket
+                )
+            })
+        });
+        if has_tlm2 {
+            out.push_str(
+                "#if __has_include(<tlm_utils/simple_initiator_socket.h>)\n\
+                 #include <tlm>\n\
+                 #include <tlm_utils/simple_initiator_socket.h>\n\
+                 #include <tlm_utils/simple_target_socket.h>\n\
+                 #endif\n",
+            );
+        }
         out.push_str("#include <uvm>\n");
         out.push_str(
             "#if __has_include(<crave/experimental/Experimental.hpp>)\n\
              #include <crave/ConstrainedRandom.hpp>\n\
              #include <crave/experimental/Experimental.hpp>\n\
              #include <crave/experimental/SystemC.hpp>\n\
+             #if __has_include(<crave2uvm/crave2uvm.h>)\n\
+             #include <crave2uvm/crave2uvm.h>\n\
+             #elif __has_include(<crave2uvm.h>)\n\
+             #include <crave2uvm.h>\n\
+             #else\n\
              #include <uvm_randomized_sequence_item.h>\n\
-             namespace uvm { using ::uvm_randomized_sequence_item; }\n\
+             #include <uvm_randomized_sequence.h>\n\
+             #include <uvm_randomized_reg.h>\n\
+             #endif\n\
+             namespace uvm {\n\
+               using ::uvm_randomized_sequence_item;\n\
+               using ::uvm_randomized_sequence;\n\
+               using ::uvm_randomized_reg;\n\
+             }\n\
              #define SVCC_CRV_NAME_T crave::crv_object_name\n\
              #else\n\
              #include <crave2/crave.hpp>\n\
              #define SVCC_CRV_NAME_T const std::string&\n\
-             #endif\n",
+             #endif\n\
+             #if __has_include(<fc4sc/fc4sc.hpp>)\n\
+             #include <fc4sc/fc4sc.hpp>\n\
+             #else\n\
+             #include <fc4sc.hpp>\n\
+             #endif\n\n",
         );
-        out.push_str("#include <fc4sc.hpp>\n\n");
 
         let has_randc = module.classes.iter().any(|c| {
             c.fields
@@ -147,6 +182,12 @@ impl BackendEmitter for ScEmitter {
         for en in &module.enums {
             emit_sc_enum(&mut out, en);
         }
+        for st in &module.structs {
+            emit_sc_struct(&mut out, st);
+        }
+        if !module.dpi_decls.is_empty() {
+            emit_sc_dpi_decls(&mut out, &module.dpi_decls);
+        }
         for cb in &module.clockings {
             emit_sc_clocking(&mut out, cb);
         }
@@ -154,6 +195,7 @@ impl BackendEmitter for ScEmitter {
             emit_sc_class(
                 &mut out,
                 cls,
+                &module.classes,
                 &module.crv_arena,
                 self.max_clauses_per_constraint,
             )?;
@@ -236,28 +278,120 @@ fn emit_sc_clocking(out: &mut String, cb: &ClockingDecl) {
     out.push_str("};\n\n");
 }
 
+fn emit_sc_struct(out: &mut String, st: &StructDecl) {
+    let _ = writeln!(out, "// svcc:struct {} packed={}", st.name, st.packed);
+    let _ = writeln!(out, "struct {} {{", st.name);
+    for f in &st.fields {
+        let cpp_ty = format_cpp_type(&f.ty);
+        if let Some(def) = &f.default_expr {
+            let _ = writeln!(out, "  {} {} = {};", cpp_ty, f.name, def);
+        } else {
+            let _ = writeln!(out, "  {} {}{{}};", cpp_ty, f.name);
+        }
+    }
+    out.push_str("};\n\n");
+}
+
+fn emit_sc_dpi_decls(out: &mut String, decls: &[DpiDecl]) {
+    out.push_str("extern \"C\" {\n");
+    for d in decls {
+        let dir = if d.is_export { "export" } else { "import" };
+        let params_s: Vec<String> = d
+            .params
+            .iter()
+            .map(|(ty, nm)| format!("{ty} {nm}"))
+            .collect();
+        let _ = writeln!(out, "  // svcc:dpi {dir} {} -> {}", d.sv_name, d.c_name);
+        let _ = writeln!(
+            out,
+            "  {} {}({});",
+            d.return_type,
+            d.c_name,
+            params_s.join(", ")
+        );
+    }
+    out.push_str("}\n\n");
+}
+
 fn emit_sc_class(
     out: &mut String,
     cls: &ClassDecl,
+    all_classes: &[ClassDecl],
     arena: &CrvArena,
     max_clauses_per_constraint: Option<usize>,
 ) -> Result<(), SvccError> {
+    if cls.role == UvmRole::InterfaceClass {
+        let prov_span = cls.provenance.format_span();
+        if !prov_span.is_empty() {
+            let _ = writeln!(out, "// svcc:src {prov_span}");
+        }
+        if !cls.type_params.is_empty() {
+            let tps: Vec<String> = cls
+                .type_params
+                .iter()
+                .map(|(p, d)| match d {
+                    Some(def) => format!("typename {p} = {def}"),
+                    None => format!("typename {p}"),
+                })
+                .collect();
+            let _ = writeln!(out, "template <{}>", tps.join(", "));
+        }
+        let mut bases = Vec::new();
+        for imp in &cls.implements {
+            bases.push(format!("public virtual {imp}"));
+        }
+        if bases.is_empty() {
+            let _ = writeln!(out, "class {} {{", cls.name);
+        } else {
+            let _ = writeln!(out, "class {} : {} {{", cls.name, bases.join(", "));
+        }
+        out.push_str("public:\n");
+        let _ = writeln!(out, "  virtual ~{}() = default;", cls.name);
+        for m in &cls.methods {
+            let ret = m.return_type.as_deref().unwrap_or("void");
+            let params_s: Vec<String> = m
+                .params
+                .iter()
+                .map(|(ty, nm)| format!("{ty} {nm}"))
+                .collect();
+            let _ = writeln!(
+                out,
+                "  virtual {} {}({}) = 0;",
+                ret,
+                m.name,
+                params_s.join(", ")
+            );
+        }
+        out.push_str("};\n\n");
+        return Ok(());
+    }
+
     let item_ty = cls.item_type.as_deref().unwrap_or("uvm::uvm_sequence_item");
-    let base_cpp = match cls.role {
-        UvmRole::SequenceItem => "uvm::uvm_randomized_sequence_item".to_string(),
-        UvmRole::Sequence => format!("uvm::uvm_randomized_sequence<{item_ty}>"),
-        UvmRole::Reg => "uvm::uvm_randomized_reg".to_string(),
-        UvmRole::RegBlock => "uvm::uvm_reg_block".to_string(),
-        UvmRole::Driver => format!("uvm::uvm_driver<{item_ty}>"),
-        UvmRole::Monitor => "uvm::uvm_monitor".to_string(),
-        UvmRole::Sequencer => format!("uvm::uvm_sequencer<{item_ty}>"),
-        UvmRole::Agent => "uvm::uvm_agent".to_string(),
-        UvmRole::Env => "uvm::uvm_env".to_string(),
-        UvmRole::Scoreboard => "uvm::uvm_scoreboard".to_string(),
-        UvmRole::Subscriber => format!("uvm::uvm_subscriber<{item_ty}>"),
-        UvmRole::Test => "uvm::uvm_test".to_string(),
-        UvmRole::Component => "uvm::uvm_component".to_string(),
-        UvmRole::Object | UvmRole::PlainClass => "uvm::uvm_object".to_string(),
+    let user_base = cls
+        .base_class
+        .as_deref()
+        .filter(|b| !b.is_empty() && !b.starts_with("uvm_"));
+    let base_cpp = if let Some(ub) = user_base {
+        ub.to_string()
+    } else {
+        match cls.role {
+            UvmRole::SequenceItem => "uvm::uvm_randomized_sequence_item".to_string(),
+            UvmRole::Sequence => format!("uvm::uvm_randomized_sequence<{item_ty}>"),
+            UvmRole::Reg => "uvm::uvm_randomized_reg".to_string(),
+            UvmRole::RegBlock => "uvm::uvm_reg_block".to_string(),
+            UvmRole::Driver => format!("uvm::uvm_driver<{item_ty}>"),
+            UvmRole::Monitor => "uvm::uvm_monitor".to_string(),
+            UvmRole::Sequencer => format!("uvm::uvm_sequencer<{item_ty}>"),
+            UvmRole::Agent => "uvm::uvm_agent".to_string(),
+            UvmRole::Env => "uvm::uvm_env".to_string(),
+            UvmRole::Scoreboard => "uvm::uvm_scoreboard".to_string(),
+            UvmRole::Subscriber => format!("uvm::uvm_subscriber<{item_ty}>"),
+            UvmRole::Test => "uvm::uvm_test".to_string(),
+            UvmRole::Component => "uvm::uvm_component".to_string(),
+            UvmRole::Callback => "uvm::uvm_callback".to_string(),
+            UvmRole::InterfaceClass => unreachable!(),
+            UvmRole::Object | UvmRole::PlainClass => "uvm::uvm_object".to_string(),
+        }
     };
 
     let prov_span = cls.provenance.format_span();
@@ -267,12 +401,41 @@ fn emit_sc_class(
     for mu in &cls.provenance.macro_uses {
         let _ = writeln!(out, "// svcc:macro {}", format_macro_provenance(mu));
     }
-    let _ = writeln!(out, "class {} : public {} {{", cls.name, base_cpp);
-    out.push_str("public:\n");
-    if cls.role.is_component() {
-        let _ = writeln!(out, "  UVM_COMPONENT_UTILS({});", cls.name);
+    if !cls.type_params.is_empty() {
+        let tps: Vec<String> = cls
+            .type_params
+            .iter()
+            .map(|(p, d)| match d {
+                Some(def) => format!("typename {p} = {def}"),
+                None => format!("typename {p}"),
+            })
+            .collect();
+        let _ = writeln!(out, "template <{}>", tps.join(", "));
+    }
+    let is_plain_oop = cls.role == UvmRole::PlainClass
+        && (!cls.type_params.is_empty() || !cls.implements.is_empty());
+    let mut base_clauses = Vec::new();
+    if !is_plain_oop || user_base.is_some() {
+        base_clauses.push(format!("public {base_cpp}"));
+    }
+    for imp in &cls.implements {
+        base_clauses.push(format!("public virtual {imp}"));
+    }
+    if base_clauses.is_empty() {
+        let _ = writeln!(out, "class {} {{", cls.name);
     } else {
-        let _ = writeln!(out, "  UVM_OBJECT_UTILS({});", cls.name);
+        let _ = writeln!(out, "class {} : {} {{", cls.name, base_clauses.join(", "));
+    }
+    out.push_str("public:\n");
+    if !is_plain_oop {
+        if cls.role.is_component() {
+            let _ = writeln!(out, "  UVM_COMPONENT_UTILS({});", cls.name);
+        } else {
+            let _ = writeln!(out, "  UVM_OBJECT_UTILS({});", cls.name);
+        }
+    }
+    for cb in &cls.registered_callbacks {
+        let _ = writeln!(out, "  UVM_REGISTER_CB({}, {});", cls.name, cb);
     }
     out.push('\n');
 
@@ -296,8 +459,17 @@ fn emit_sc_class(
         let port_cpp = match port.kind {
             TlmPortKind::AnalysisPort => format!("uvm::uvm_analysis_port<{}>", port.item_type),
             TlmPortKind::AnalysisExport => format!("uvm::uvm_analysis_export<{}>", port.item_type),
+            TlmPortKind::AnalysisFifo => {
+                format!("uvm::uvm_tlm_analysis_fifo<{}>", port.item_type)
+            }
             TlmPortKind::SeqItemPullPort => {
                 format!("uvm::uvm_seq_item_pull_port<{}>", port.item_type)
+            }
+            TlmPortKind::Tlm2InitiatorSocket => {
+                format!("tlm_utils::simple_initiator_socket<{}>", cls.name)
+            }
+            TlmPortKind::Tlm2TargetSocket => {
+                format!("tlm_utils::simple_target_socket<{}>", cls.name)
             }
         };
         let _ = writeln!(out, "  {} {}{{\"{}\"}};", port_cpp, port.name, port.name);
@@ -338,15 +510,27 @@ fn emit_sc_class(
                 }
             }
         } else {
-            let default_init = if f.ty.kind == ScalarKind::String {
-                "\"\""
-            } else {
-                "0"
+            let default_init = match &f.ty.kind {
+                ScalarKind::String => "\"\"",
+                ScalarKind::StructRef(_)
+                | ScalarKind::DynamicArray(_)
+                | ScalarKind::Queue(_)
+                | ScalarKind::AssocArray { .. } => "{}",
+                ScalarKind::ClassRef(_) => "nullptr",
+                _ => "0",
             };
-            let _ = writeln!(out, "  {} {} = {};", cpp_ty, f.name, default_init);
+            if default_init == "{}" {
+                let _ = writeln!(out, "  {} {}{{}};", cpp_ty, f.name);
+            } else {
+                let _ = writeln!(out, "  {} {} = {};", cpp_ty, f.name, default_init);
+            }
         }
         if let Some(ral) = &f.ral_meta {
-            let _ = writeln!(out, "  uvm::uvm_reg_field {}_reg_field;", f.name);
+            let _ = writeln!(
+                out,
+                "  uvm::uvm_reg_field {}_reg_field{{\"{}\"}};",
+                f.name, f.name
+            );
             let _ = writeln!(
                 out,
                 "  // RAL slice [{}:{}] access={}",
@@ -377,7 +561,7 @@ fn emit_sc_class(
                     };
                     let _ = writeln!(
                         out,
-                        "  crave::crv_constraint {}{{this, \"{}\",\n    {}\n  }};",
+                        "  crave::crv_constraint {}{{\"{}\",\n    {}\n  }};",
                         pname,
                         pname,
                         chunk.join(",\n    ")
@@ -386,7 +570,7 @@ fn emit_sc_class(
             } else {
                 let _ = writeln!(
                     out,
-                    "  crave::crv_constraint {}{{this, \"{}\",\n    {}\n  }};",
+                    "  crave::crv_constraint {}{{\"{}\",\n    {}\n  }};",
                     cb.name,
                     cb.name,
                     rendered.join(",\n    ")
@@ -398,7 +582,7 @@ fn emit_sc_class(
             let sname = format!("{}__soft_{}", cb.name, idx);
             let _ = writeln!(
                 out,
-                "  crave::crv_soft_constraint {}{{this, \"{}\", {}}};",
+                "  crave::crv_soft_constraint {}{{\"{}\", {}}};",
                 sname, sname, expr_s
             );
         }
@@ -406,29 +590,100 @@ fn emit_sc_class(
     out.push('\n');
 
     // Constructor
-    if cls.role.is_component() {
+    if is_plain_oop {
+        let _ = writeln!(out, "  {}() = default;", cls.name);
+        let _ = writeln!(out, "  virtual ~{}() = default;", cls.name);
+    } else if cls.role.is_component() {
+        let has_tlm2_init = cls
+            .tlm_ports
+            .iter()
+            .any(|p| p.kind == TlmPortKind::Tlm2InitiatorSocket);
+        let has_tlm2_targ = cls
+            .tlm_ports
+            .iter()
+            .any(|p| p.kind == TlmPortKind::Tlm2TargetSocket);
+        if has_tlm2_init || has_tlm2_targ {
+            let _ = writeln!(
+                out,
+                "  explicit {}(uvm::uvm_component_name name) : {}(name) {{",
+                cls.name, base_cpp
+            );
+            out.push_str("#if __has_include(<tlm_utils/simple_initiator_socket.h>)\n");
+            for port in &cls.tlm_ports {
+                match port.kind {
+                    TlmPortKind::Tlm2InitiatorSocket => {
+                        let _ = writeln!(
+                            out,
+                            "    {0}.register_nb_transport_bw(this, &{1}::nb_transport_bw);\n    {0}.register_invalidate_direct_mem_ptr(this, &{1}::invalidate_direct_mem_ptr);",
+                            port.name, cls.name
+                        );
+                    }
+                    TlmPortKind::Tlm2TargetSocket => {
+                        let _ = writeln!(
+                            out,
+                            "    {0}.register_b_transport(this, &{1}::b_transport);\n    {0}.register_nb_transport_fw(this, &{1}::nb_transport_fw);\n    {0}.register_get_direct_mem_ptr(this, &{1}::get_direct_mem_ptr);",
+                            port.name, cls.name
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            out.push_str("#endif\n  }\n");
+            out.push_str("#if __has_include(<tlm_utils/simple_initiator_socket.h>)\n");
+            if has_tlm2_init {
+                out.push_str(
+                    "  virtual tlm::tlm_sync_enum nb_transport_bw(tlm::tlm_generic_payload&, tlm::tlm_phase&, sc_core::sc_time&) { return tlm::TLM_COMPLETED; }\n\
+                     \x20 virtual void invalidate_direct_mem_ptr(sc_dt::uint64, sc_dt::uint64) {}\n",
+                );
+            }
+            if has_tlm2_targ {
+                out.push_str(
+                    "  virtual void b_transport(tlm::tlm_generic_payload&, sc_core::sc_time&) {}\n\
+                     \x20 virtual tlm::tlm_sync_enum nb_transport_fw(tlm::tlm_generic_payload&, tlm::tlm_phase&, sc_core::sc_time&) { return tlm::TLM_COMPLETED; }\n\
+                     \x20 virtual bool get_direct_mem_ptr(tlm::tlm_generic_payload&, tlm::tlm_dmi&) { return false; }\n",
+                );
+            }
+            out.push_str("#endif\n");
+        } else {
+            let _ = writeln!(
+                out,
+                "  explicit {}(uvm::uvm_component_name name) : {}(name) {{}}",
+                cls.name, base_cpp
+            );
+        }
+    } else if cls.role == UvmRole::Callback {
         let _ = writeln!(
             out,
-            "  explicit {}(uvm::uvm_component_name name) : {}(name) {{}}",
-            cls.name, base_cpp
+            "  explicit {}(const std::string& name = \"{}\") : {}(name) {{}}",
+            cls.name, cls.name, base_cpp
         );
     } else if cls.role == UvmRole::Reg {
         let n_bits = cls.reg_width_bits.unwrap_or(32);
         let _ = writeln!(
             out,
-            "  explicit {}(const std::string& name = \"{}\") : {}(name, {}, uvm::UVM_NO_COVERAGE) {{",
+            "  explicit {}(SVCC_CRV_NAME_T name = \"{}\") : {}(name, {}, uvm::UVM_NO_COVERAGE) {{",
             cls.name, cls.name, base_cpp, n_bits
         );
         if cls.sv_signedness {
-            out.push_str("    set_sv_signedness(true);\n");
+            out.push_str("    crave::set_sv_signedness(true);\n");
         }
         for f in &cls.fields {
             if let Some(ral) = &f.ral_meta {
                 let _ = writeln!(
                     out,
-                    "    bind_field({}, &{}_reg_field, \"{}\", {}, {});",
-                    f.name, f.name, ral.access, ral.lsb, ral.width
+                    "    {0}_reg_field.configure(this, {1}, {2}, \"{3}\", {4}, {5}ULL, {6}, {7}, false);",
+                    f.name,
+                    ral.width,
+                    ral.lsb,
+                    ral.access,
+                    if ral.volatile { "true" } else { "false" },
+                    ral.reset,
+                    if ral.has_reset { "true" } else { "false" },
+                    if f.is_rand { "true" } else { "false" }
                 );
+                if f.is_rand {
+                    let _ = writeln!(out, "    bind_field(&{0}_reg_field, {0});", f.name);
+                }
             }
         }
         out.push_str("  }\n");
@@ -486,6 +741,9 @@ fn emit_sc_class(
             "  {}(const {}& rhs) : {}(rhs.get_name()) {{",
             cls.name, cls.name, base_cpp
         );
+        if cls.role == UvmRole::SequenceItem {
+            out.push_str("    uvm::uvm_sequence_item::operator=(rhs);\n");
+        }
         if cls.sv_signedness && cls.fields.iter().any(|f| f.is_rand) {
             out.push_str("    crave::set_sv_signedness(true);\n");
         }
@@ -502,6 +760,9 @@ fn emit_sc_class(
         out.push_str("  }\n\n");
         let _ = writeln!(out, "  {}& operator=(const {}& rhs) {{", cls.name, cls.name);
         out.push_str("    if (this != &rhs) {\n");
+        if cls.role == UvmRole::SequenceItem {
+            out.push_str("      uvm::uvm_sequence_item::operator=(rhs);\n");
+        }
         for f in &cls.fields {
             if f.ops.copy {
                 let cty = format_cpp_type(&f.ty);
@@ -516,9 +777,18 @@ fn emit_sc_class(
     }
 
     // Component `build_phase`, `connect_phase`, and lowered procedural `run_phase` / `body()`
-    if !cls.subcomponents.is_empty() {
+    let build_ops: Vec<&SchedOp> = cls
+        .methods
+        .iter()
+        .filter(|m| m.phase == PhaseKind::Build)
+        .flat_map(|m| m.body_ops.iter())
+        .collect();
+    if !cls.subcomponents.is_empty() || !build_ops.is_empty() {
         out.push_str("\n  void build_phase(uvm::uvm_phase& phase) override {\n");
         let _ = writeln!(out, "    {}::build_phase(phase);", base_cpp);
+        for op in &build_ops {
+            emit_sc_sched_ops(out, std::slice::from_ref(*op), &cls.fields, "    ", 0);
+        }
         for sub in &cls.subcomponents {
             let _ = writeln!(
                 out,
@@ -528,35 +798,104 @@ fn emit_sc_class(
         }
         out.push_str("  }\n");
     }
-    if !cls.tlm_connections.is_empty() {
+    let connect_ops: Vec<&SchedOp> = cls
+        .methods
+        .iter()
+        .filter(|m| m.phase == PhaseKind::Connect)
+        .flat_map(|m| m.body_ops.iter())
+        .collect();
+    if !cls.tlm_connections.is_empty() || !connect_ops.is_empty() {
         out.push_str("\n  void connect_phase(uvm::uvm_phase& phase) override {\n");
         let _ = writeln!(out, "    {}::connect_phase(phase);", base_cpp);
         for conn in &cls.tlm_connections {
-            let lhs = conn.initiator.replace('.', "->");
-            let rhs = conn.target.replace('.', "->");
+            let lhs = conn.initiator.replacen('.', "->", 1);
+            let rhs = conn.target.replacen('.', "->", 1);
+            let is_tlm2_conn = conn.initiator.split('.').next_back().is_some_and(|pname| {
+                all_classes.iter().any(|c| {
+                    c.tlm_ports.iter().any(|p| {
+                        p.name == pname
+                            && matches!(
+                                p.kind,
+                                TlmPortKind::Tlm2InitiatorSocket | TlmPortKind::Tlm2TargetSocket
+                            )
+                    })
+                })
+            });
             let _ = writeln!(
                 out,
                 "    // svcc:connect {} -> {}",
                 conn.initiator, conn.target
             );
-            let _ = writeln!(out, "    this->{}.connect({});", lhs, rhs);
+            if is_tlm2_conn {
+                let _ = writeln!(out, "    this->{}.bind({});", lhs, rhs);
+            } else {
+                let _ = writeln!(out, "    this->{}.connect({});", lhs, rhs);
+            }
+        }
+        for op in &connect_ops {
+            emit_sc_sched_ops(out, std::slice::from_ref(*op), &cls.fields, "    ", 0);
         }
         out.push_str("  }\n");
     }
 
+    let has_write_method = cls
+        .methods
+        .iter()
+        .any(|m| m.name == "write" && !m.body_ops.is_empty());
+    if cls.role == UvmRole::Subscriber && !has_write_method {
+        let _ = writeln!(
+            out,
+            "\n  void write(const {item_ty}& t) override {{ (void)t; }}"
+        );
+    }
+
     for m in &cls.methods {
-        if m.body_ops.is_empty() {
+        if matches!(m.phase, PhaseKind::Build | PhaseKind::Connect) {
+            continue;
+        }
+        if m.body_ops.is_empty()
+            && !m.is_pure_virtual
+            && !is_plain_oop
+            && cls.role != UvmRole::Callback
+        {
             continue;
         }
         out.push('\n');
         if m.name == "body" && cls.role == UvmRole::Sequence {
             out.push_str("  void body() override {\n");
-        } else if m.is_task && cls.role.is_component() {
+        } else if m.name == "write" && cls.role == UvmRole::Subscriber {
+            let _ = writeln!(out, "  void write(const {item_ty}& t) override {{");
+        } else if m.is_task && cls.role.is_component() && matches!(m.phase, PhaseKind::Run) {
             let _ = writeln!(out, "  void {}(uvm::uvm_phase& phase) override {{", m.name);
         } else {
-            let _ = writeln!(out, "  void {}() {{", m.name);
+            let ret = m.return_type.as_deref().unwrap_or("void");
+            let params_s: Vec<String> = m
+                .params
+                .iter()
+                .map(|(ty, nm)| format!("{ty} {nm}"))
+                .collect();
+            let virt =
+                if m.is_virtual || cls.role == UvmRole::Callback || !cls.implements.is_empty() {
+                    "virtual "
+                } else {
+                    ""
+                };
+            let ovr = if !cls.implements.is_empty() && !m.is_pure_virtual {
+                " override"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  {}{} {}({}){} {{",
+                virt,
+                ret,
+                m.name,
+                params_s.join(", "),
+                ovr
+            );
         }
-        emit_sc_sched_ops(out, &m.body_ops, "    ", 0);
+        emit_sc_sched_ops(out, &m.body_ops, &cls.fields, "    ", 0);
         out.push_str("  }\n");
     }
 
@@ -588,7 +927,13 @@ fn format_macro_provenance(mu: &svcc_ir::MacroCallProvenance) -> String {
     }
 }
 
-fn emit_sc_sched_ops(out: &mut String, ops: &[SchedOp], indent: &str, depth: usize) {
+fn emit_sc_sched_ops(
+    out: &mut String,
+    ops: &[SchedOp],
+    fields: &[svcc_ir::FieldDecl],
+    indent: &str,
+    depth: usize,
+) {
     for (idx, op) in ops.iter().enumerate() {
         match op {
             SchedOp::WaitPosEdge { signal } => {
@@ -631,7 +976,7 @@ fn emit_sc_sched_ops(out: &mut String, ops: &[SchedOp], indent: &str, depth: usi
                     let _ = writeln!(out, "{indent}sc_core::sc_spawn([&, {tok}]() {{");
                     let inner_indent = format!("{indent}  ");
                     let _ = writeln!(out, "{inner_indent}if ({tok}->load()) return;");
-                    emit_sc_sched_ops(out, br, &inner_indent, depth + 1);
+                    emit_sc_sched_ops(out, br, fields, &inner_indent, depth + 1);
                     let _ = writeln!(out, "{inner_indent}{ev}.notify();");
                     let _ = writeln!(out, "{indent}}});");
                 }
@@ -677,11 +1022,148 @@ fn emit_sc_sched_ops(out: &mut String, ops: &[SchedOp], indent: &str, depth: usi
                     out,
                     "{indent}for (uint32_t {iv} = 0; {iv} < {count}U; ++{iv}) {{"
                 );
-                emit_sc_sched_ops(out, body, &format!("{indent}  "), depth + 1);
+                emit_sc_sched_ops(out, body, fields, &format!("{indent}  "), depth + 1);
                 let _ = writeln!(out, "{indent}}}");
             }
+            SchedOp::RaiseObjection { phase, .. } => {
+                let _ = writeln!(out, "{indent}{phase}.raise_objection(this);");
+            }
+            SchedOp::DropObjection { phase, .. } => {
+                let _ = writeln!(out, "{indent}{phase}.drop_objection(this);");
+            }
+            SchedOp::SetDrainTimeNs { phase, ns } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}if (auto* obj_ = {phase}.get_objection()) obj_->set_drain_time(this, sc_core::sc_time({ns}, sc_core::SC_NS));"
+                );
+            }
+            SchedOp::ConfigDbSet {
+                value_type,
+                inst_path,
+                field,
+                value_expr,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}uvm::uvm_config_db<{value_type}>::set(this, \"{inst_path}\", \"{field}\", {value_expr});"
+                );
+            }
+            SchedOp::ConfigDbGet {
+                value_type,
+                inst_path,
+                field,
+                target_var,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}(void)uvm::uvm_config_db<{value_type}>::get(this, \"{inst_path}\", \"{field}\", {target_var});"
+                );
+            }
+            SchedOp::FactoryTypeOverride {
+                orig_type,
+                override_type,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{orig_type}::type_id::set_type_override({override_type}::get_type());"
+                );
+            }
+            SchedOp::FactoryInstOverride {
+                orig_type,
+                override_type,
+                inst_path,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}this->set_inst_override_by_type(\"{inst_path}\", {orig_type}::get_type(), {override_type}::get_type());"
+                );
+            }
+            SchedOp::StartSequence { seq_var, seqr_expr } => {
+                let seqr_cpp = seqr_expr.replace('.', "->");
+                let _ = writeln!(out, "{indent}{seq_var}->start({seqr_cpp});");
+            }
+            SchedOp::GetNextItem { item_var } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}this->seq_item_port.get_next_item({item_var});"
+                );
+            }
+            SchedOp::ItemDone => {
+                let _ = writeln!(out, "{indent}this->seq_item_port.item_done();");
+            }
+            SchedOp::CreateObject {
+                target_var,
+                class_name,
+                inst_name,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{target_var} = {class_name}::type_id::create(\"{inst_name}\");"
+                );
+            }
+            SchedOp::DoCallbacks {
+                host_type,
+                cb_type,
+                method_call,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}UVM_DO_CALLBACKS({host_type}, {cb_type}, {method_call});"
+                );
+            }
+            SchedOp::Tlm2BTransport {
+                socket,
+                payload,
+                delay_ns,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{{ sc_core::sc_time tlm_d_({delay_ns}, sc_core::SC_NS); this->{socket}->b_transport({payload}, tlm_d_); }}"
+                );
+            }
+            SchedOp::Tlm2NbTransportFw {
+                socket,
+                payload,
+                phase,
+                delay_ns,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{{ tlm::tlm_phase tlm_p_ = {phase}; sc_core::sc_time tlm_d_({delay_ns}, sc_core::SC_NS); (void)this->{socket}->nb_transport_fw({payload}, tlm_p_, tlm_d_); }}"
+                );
+            }
+            SchedOp::Tlm2InvalidateDmi {
+                socket,
+                start_addr,
+                end_addr,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}this->{socket}->invalidate_direct_mem_ptr(0x{start_addr:X}ULL, 0x{end_addr:X}ULL);"
+                );
+            }
+            SchedOp::Return { expr } => {
+                if let Some(e) = expr {
+                    let _ = writeln!(out, "{indent}return {e};");
+                } else {
+                    let _ = writeln!(out, "{indent}return;");
+                }
+            }
             SchedOp::Assign { lhs, rhs, .. } => {
-                let _ = writeln!(out, "{indent}// svcc:assign {lhs} = {rhs}");
+                let is_known_field = fields.iter().any(|f| !f.is_rand && f.name == *lhs);
+                let rhs_safe = !rhs.is_empty()
+                    && !rhs.contains('.')
+                    && !rhs.contains('\'')
+                    && !rhs.contains("new")
+                    && !rhs.contains("::");
+                if is_known_field && rhs_safe {
+                    let _ = writeln!(
+                        out,
+                        "{indent}this->{lhs} = {rhs}; // svcc:assign {lhs} = {rhs}"
+                    );
+                } else {
+                    let _ = writeln!(out, "{indent}// svcc:assign {lhs} = {rhs}");
+                }
             }
             SchedOp::Call { stmt } => {
                 let _ = writeln!(out, "{indent}// svcc:call {stmt}");
@@ -868,6 +1350,11 @@ fn emit_sc_sva_observer(out: &mut String, prop: &SvaPropertyDecl, force_bitmask_
 fn emit_sc_field_methods(out: &mut String, cls: &ClassDecl) {
     out.push('\n');
     out.push_str("  void do_copy(const uvm::uvm_object& rhs) override {\n");
+    if cls.role == UvmRole::SequenceItem {
+        out.push_str("    uvm::uvm_sequence_item::do_copy(rhs);\n");
+    } else if cls.role == UvmRole::Object {
+        out.push_str("    uvm::uvm_object::do_copy(rhs);\n");
+    }
     let _ = writeln!(
         out,
         "    const auto* rhs_ = dynamic_cast<const {}*>(&rhs);\n    if (!rhs_) return;",
@@ -1005,6 +1492,16 @@ pub fn format_cpp_type(ty: &IrType) -> String {
         ScalarKind::String => "std::string".into(),
         ScalarKind::Real => "double".into(),
         ScalarKind::ClassRef(c) => format!("{c}*"),
+        ScalarKind::StructRef(s) => s.clone(),
+        ScalarKind::DynamicArray(inner) => format!("std::vector<{}>", format_cpp_type(inner)),
+        ScalarKind::Queue(inner) => format!("std::deque<{}>", format_cpp_type(inner)),
+        ScalarKind::AssocArray { key, val } => {
+            format!(
+                "std::map<{}, {}>",
+                format_cpp_type(key),
+                format_cpp_type(val)
+            )
+        }
         ScalarKind::Enum(_) => {
             if ty.width <= 8 {
                 "uint8_t".into()
@@ -1131,23 +1628,25 @@ fn format_crave_expr(id: ExprId, arena: &CrvArena, cls: &ClassDecl) -> Result<St
                 .map(|f| format_cpp_type(&f.ty))
                 .unwrap_or_else(|| "uint32_t".into());
 
-            let mut chain = format!("crave::distribution<{cpp_ty}>()");
+            let mut dist_args = Vec::with_capacity(items.len());
             for it in items {
                 let w = it.weight;
                 match (&it.elem, it.kind) {
                     (InsideElem::Single(v), _) => {
                         let vs = format_crave_expr(*v, arena, cls)?;
-                        let _ = write!(chain, ".add({vs}, {w}U)");
+                        dist_args.push(format!("crave::dist_per_value<{cpp_ty}>({vs}, {w}U)"));
                     }
                     (InsideElem::Range { low, high }, DistWeightKind::PerValue) => {
                         let lo = format_crave_expr(*low, arena, cls)?;
                         let hi = format_crave_expr(*high, arena, cls)?;
-                        let _ = write!(chain, ".add_range({lo}, {hi}, {w}U)");
+                        dist_args
+                            .push(format!("crave::dist_per_value<{cpp_ty}>({lo}, {hi}, {w}U)"));
                     }
                     (InsideElem::Range { low, high }, DistWeightKind::SplitRange) => {
                         let lo = format_crave_expr(*low, arena, cls)?;
                         let hi = format_crave_expr(*high, arena, cls)?;
-                        let _ = write!(chain, ".add_weighted_range({lo}, {hi}, {w}U)");
+                        dist_args
+                            .push(format!("crave::dist_per_range<{cpp_ty}>({lo}, {hi}, {w}U)"));
                     }
                     _ => {
                         return Err(SvccError::new(
@@ -1157,7 +1656,10 @@ fn format_crave_expr(id: ExprId, arena: &CrvArena, cls: &ClassDecl) -> Result<St
                     }
                 }
             }
-            Ok(format!("crave::dist({t}, {chain})"))
+            Ok(format!(
+                "crave::dist({t}, crave::make_distribution({}))",
+                dist_args.join(", ")
+            ))
         }
         CrvExpr::Unique { vars } => {
             let mut pairs = Vec::new();

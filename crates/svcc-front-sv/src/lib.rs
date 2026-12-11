@@ -16,10 +16,11 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use svcc_ir::{
     BinKind, ClassDecl, ClockingDecl, ConstraintBlock, CovBin, CovergroupDecl, CoverpointDecl,
-    CrossDecl, CrvArena, EnumDecl, FieldDecl, FieldOps, Frontend, FrontendMetrics, IrModule,
-    IrType, JoinKind, MacroCallProvenance, MethodDecl, OwnershipMode, PhaseKind, Provenance,
-    RalFieldMeta, RalMapSpec, RalRegInstance, ScalarKind, SchedOp, SourceLang, SubComponentDecl,
-    SvaPropertyDecl, SvccError, TlmConnection, TlmPortDecl, TlmPortKind, UvmRole,
+    CrossDecl, CrvArena, DpiDecl, EnumDecl, FieldDecl, FieldOps, Frontend, FrontendMetrics,
+    IrModule, IrType, JoinKind, MacroCallProvenance, MethodDecl, OwnershipMode, PhaseKind,
+    Provenance, RalFieldMeta, RalMapSpec, RalRegInstance, ScalarKind, SchedOp, SourceLang,
+    StructDecl, StructFieldDecl, SubComponentDecl, SvaPropertyDecl, SvccError, TlmConnection,
+    TlmPortDecl, TlmPortKind, UvmRole,
 };
 use svcc_svlang::model::extract_ral_blocks;
 use svcc_svlang::model::{Design as SvModelDesign, PhaseKind as SvPhaseKind, UvmKind};
@@ -84,7 +85,19 @@ impl Frontend for SvFrontend {
                                 && !(self.cst_fallback
                                     && d.message.contains("cannot find include file"))
                         }
-                        _ => false,
+                        svcc_svlang::syntax::DiagnosticStage::Semantic => {
+                            // Propagate IEEE 1800-2023 semantic errors; in standalone VIP
+                            // `cst_fallback` mode (where `uvm_pkg` is not compiled alongside),
+                            // only tolerate unresolved external UVM identifiers/types/packages.
+                            if !self.cst_fallback {
+                                true
+                            } else {
+                                !(d.message.starts_with("use of undeclared identifier '")
+                                    || d.message.contains("unknown package 'uvm_pkg'")
+                                    || d.message.contains("package 'uvm_pkg' not found"))
+                            }
+                        }
+                        svcc_svlang::syntax::DiagnosticStage::FileList => true,
                     }
                 })
                 .collect();
@@ -125,6 +138,8 @@ impl Frontend for SvFrontend {
                 tree.root,
                 &mut cst_classes,
                 &mut module.enums,
+                &mut module.structs,
+                &mut module.dpi_decls,
                 &mut module.clockings,
                 &mut named_sva_props,
                 &mut module.properties,
@@ -139,6 +154,7 @@ impl Frontend for SvFrontend {
             .iter()
             .map(|e| (e.name.clone(), e.width))
             .collect();
+        let struct_names: HashSet<String> = module.structs.iter().map(|s| s.name.clone()).collect();
         let mut enum_consts: Vec<(String, u64, u32)> = module
             .enums
             .iter()
@@ -159,10 +175,15 @@ impl Frontend for SvFrontend {
         let clocking_names: HashSet<String> =
             module.clockings.iter().map(|c| c.name.clone()).collect();
 
-        // Collect all user class names & roles first so component children resolve even if forward/external
+        // Collect all user class names & roles first so component children & derived classes resolve
         let mut known_component_classes: HashSet<String> = HashSet::new();
+        let mut class_roles: HashMap<String, UvmRole> = HashMap::new();
         for cls in sv_design.classes() {
-            if cls.is_library || cls.is_interface {
+            if cls.is_library {
+                continue;
+            }
+            if cls.is_interface {
+                class_roles.insert(cls.name.clone(), UvmRole::InterfaceClass);
                 continue;
             }
             let cst_entry = cst_classes.get(&cls.name).copied();
@@ -173,13 +194,43 @@ impl Frontend for SvFrontend {
             } else {
                 String::new()
             };
-            if map_uvm_role(cls.uvm, &eff_base).is_component() {
+            let r = map_uvm_role(cls.uvm, &eff_base);
+            class_roles.insert(cls.name.clone(), r);
+            if r.is_component() {
                 known_component_classes.insert(cls.name.clone());
+            }
+        }
+        // Propagate inherited UVM roles through user subclass chains (e.g. fast_item extends base_item)
+        for _ in 0..4 {
+            for cls in sv_design.classes() {
+                if cls.is_library || cls.is_interface {
+                    continue;
+                }
+                let cst_entry = cst_classes.get(&cls.name).copied();
+                let eff_base = if !cls.base_name.is_empty() {
+                    cls.base_name.clone()
+                } else if let Some((tree, cls_node)) = cst_entry {
+                    extract_cst_extends(tree, cls_node).0.unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if class_roles.get(&cls.name) == Some(&UvmRole::PlainClass) {
+                    if let Some(&parent_role) = class_roles.get(&eff_base) {
+                        if parent_role != UvmRole::PlainClass
+                            && parent_role != UvmRole::InterfaceClass
+                        {
+                            class_roles.insert(cls.name.clone(), parent_role);
+                            if parent_role.is_component() {
+                                known_component_classes.insert(cls.name.clone());
+                            }
+                        }
+                    }
+                }
             }
         }
 
         for cls in sv_design.classes() {
-            if cls.is_library || cls.is_interface {
+            if cls.is_library {
                 continue;
             }
             let cst_entry = cst_classes.get(&cls.name).copied();
@@ -198,7 +249,21 @@ impl Frontend for SvFrontend {
                 cst_base.unwrap_or_default()
             };
 
-            let role = map_uvm_role(cls.uvm, &effective_base);
+            let type_params = cst_entry
+                .map(|(tree, cls_node)| extract_cst_type_params(tree, cls_node))
+                .unwrap_or_default();
+            let implements = cst_entry
+                .map(|(tree, cls_node)| extract_cst_implements(tree, cls_node))
+                .unwrap_or_default();
+
+            let role = if cls.is_interface {
+                UvmRole::InterfaceClass
+            } else {
+                class_roles
+                    .get(&cls.name)
+                    .copied()
+                    .unwrap_or_else(|| map_uvm_role(cls.uvm, &effective_base))
+            };
             let ral_reg = ral_regs_by_class.get(&cls.name);
             let ral_map = ral_blocks_by_class.get(&cls.name).map(|blk| RalMapSpec {
                 map_name: "default_map".into(),
@@ -278,7 +343,12 @@ impl Frontend for SvFrontend {
                         });
                         continue;
                     }
-                    let ty = parse_sv_property_type(pty, &enum_widths);
+                    let decl_dims = property_unpacked_dims(cst_entry, &prop.name);
+                    let mut ty =
+                        parse_sv_property_type_with_structs(pty, &enum_widths, &struct_names);
+                    if let Some(dim) = decl_dims {
+                        ty = wrap_sv_aggregate_dim(ty, &dim, &enum_widths, &struct_names);
+                    }
                     let is_randc = source_property_is_randc(cst_entry, &prop.name);
                     fields.push(FieldDecl {
                         name: prop.name.clone(),
@@ -289,6 +359,18 @@ impl Frontend for SvFrontend {
                         ral_meta: None,
                         macro_use: None,
                     });
+                }
+                // `sv-semantic` skips body population on unspecialized parameterized class
+                // templates (`class C #(type T = ...) extends T;`); recover fields from CST.
+                if fields.is_empty() && !type_params.is_empty() {
+                    if let Some((tree, cls_node)) = cst_entry {
+                        fields.extend(extract_cst_fields(
+                            tree,
+                            cls_node,
+                            &enum_widths,
+                            &struct_names,
+                        ));
+                    }
                 }
             }
 
@@ -301,6 +383,12 @@ impl Frontend for SvFrontend {
                     &cls.macros,
                 );
             apply_uvm_field_macros_from_uses(&macro_uses, &mut fields);
+            let mut registered_callbacks = Vec::new();
+            for mu in &macro_uses {
+                if mu.name == "uvm_register_cb" && mu.args.len() >= 2 {
+                    registered_callbacks.push(mu.args[1].trim().to_string());
+                }
+            }
 
             let mut constraints = Vec::new();
             if let Some((tree, cls_node)) = cst_entry {
@@ -313,19 +401,47 @@ impl Frontend for SvFrontend {
             let cst_method_bodies = cst_entry
                 .map(|(tree, cls_node)| extract_cst_method_bodies(tree, cls_node, &clocking_names))
                 .unwrap_or_default();
+            let cst_method_sigs = cst_entry
+                .map(|(tree, cls_node)| extract_cst_method_sigs(tree, cls_node))
+                .unwrap_or_default();
 
-            let methods = cls
+            let mut methods: Vec<MethodDecl> = cls
                 .methods
                 .iter()
                 .filter(|m| !m.is_builtin && m.name != "new")
-                .map(|m| MethodDecl {
-                    name: m.name.clone(),
-                    phase: map_phase_kind(&m.name, m.phase),
-                    is_task: m.is_task,
-                    is_virtual: m.is_virtual,
-                    body_ops: cst_method_bodies.get(&m.name).cloned().unwrap_or_default(),
+                .map(|m| {
+                    let sig = cst_method_sigs.get(&m.name);
+                    MethodDecl {
+                        name: m.name.clone(),
+                        phase: map_phase_kind(&m.name, m.phase),
+                        is_task: m.is_task,
+                        is_virtual: m.is_virtual,
+                        is_pure_virtual: role == UvmRole::InterfaceClass
+                            || sig.is_some_and(|s| s.0),
+                        return_type: sig.and_then(|s| s.2.clone()),
+                        params: sig.map(|s| s.3.clone()).unwrap_or_default(),
+                        body_ops: cst_method_bodies.get(&m.name).cloned().unwrap_or_default(),
+                    }
                 })
                 .collect();
+            // Ensure pure-virtual CST methods (and generic parameterized class CST methods)
+            // are captured even if `sv-semantic` omits them.
+            if role == UvmRole::InterfaceClass || !type_params.is_empty() {
+                for (mname, (is_pure, is_task, ret_ty, params)) in &cst_method_sigs {
+                    if !methods.iter().any(|m| &m.name == mname) {
+                        methods.push(MethodDecl {
+                            name: mname.clone(),
+                            phase: PhaseKind::Custom,
+                            is_task: *is_task,
+                            is_virtual: role == UvmRole::InterfaceClass || *is_pure,
+                            is_pure_virtual: *is_pure || role == UvmRole::InterfaceClass,
+                            return_type: ret_ty.clone(),
+                            params: params.clone(),
+                            body_ops: cst_method_bodies.get(mname).cloned().unwrap_or_default(),
+                        });
+                    }
+                }
+            }
 
             let macros = if macro_uses.is_empty() {
                 cls.macros.iter().map(|m| m.name.clone()).collect()
@@ -338,6 +454,9 @@ impl Frontend for SvFrontend {
                 role,
                 base_class: (!effective_base.is_empty()).then_some(effective_base),
                 item_type,
+                type_params,
+                implements,
+                registered_callbacks,
                 ownership: OwnershipMode::SvGcHandle,
                 sv_signedness: true,
                 needs_value_copy_ctor: false,
@@ -364,6 +483,11 @@ impl Frontend for SvFrontend {
                     macro_uses,
                 },
             });
+        }
+
+        if self.fail_on_syntax_error {
+            validate_interface_classes(&module, &cst_classes)?;
+            validate_duplicate_default_clockings(trees)?;
         }
 
         let lower_us = t_lower.elapsed().as_micros() as u64;
@@ -415,6 +539,8 @@ fn collect_top_cst_items<'a>(
     node: NodeId,
     cst_classes: &mut HashMap<String, (&'a Tree, NodeId)>,
     enums: &mut Vec<EnumDecl>,
+    structs: &mut Vec<StructDecl>,
+    dpi_decls: &mut Vec<DpiDecl>,
     clockings: &mut Vec<ClockingDecl>,
     named_props: &mut HashMap<String, String>,
     sva_props: &mut Vec<SvaPropertyDecl>,
@@ -436,6 +562,8 @@ fn collect_top_cst_items<'a>(
                     ch,
                     cst_classes,
                     enums,
+                    structs,
+                    dpi_decls,
                     clockings,
                     named_props,
                     sva_props,
@@ -451,8 +579,18 @@ fn collect_top_cst_items<'a>(
             }
         }
         SyntaxKind::TypedefDecl => {
-            if let Some(en) = parse_typedef_enum(&tree.text(node)) {
+            let raw = tree.text(node);
+            if let Some(en) = parse_typedef_enum(&raw) {
                 enums.push(en);
+            } else if let Some(st) = parse_typedef_struct(&raw) {
+                structs.push(st);
+            }
+        }
+        SyntaxKind::DpiImport | SyntaxKind::DpiExport => {
+            if let Some(d) =
+                parse_dpi_decl(&tree.text(node), tree.kind(node) == SyntaxKind::DpiExport)
+            {
+                dpi_decls.push(d);
             }
         }
         SyntaxKind::ClockingDecl => {
@@ -483,6 +621,8 @@ fn collect_top_cst_items<'a>(
                     ch,
                     cst_classes,
                     enums,
+                    structs,
+                    dpi_decls,
                     clockings,
                     named_props,
                     sva_props,
@@ -490,6 +630,175 @@ fn collect_top_cst_items<'a>(
                     standalone_cgs,
                     total_cgs,
                 );
+            }
+        }
+    }
+}
+
+fn parse_typedef_struct(raw: &str) -> Option<StructDecl> {
+    if !raw.contains("struct") {
+        return None;
+    }
+    let lb = raw.find('{')?;
+    let rb = raw.rfind('}')?;
+    let header = &raw[..lb];
+    let packed = header.split_whitespace().any(|w| w == "packed");
+    let name = raw[rb + 1..]
+        .trim()
+        .trim_end_matches(';')
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let empty_enums = HashMap::new();
+    let mut fields = Vec::new();
+    for stmt in raw[lb + 1..rb].split(';') {
+        let s = stmt.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let (decl_part, def_expr) = match s.split_once('=') {
+            Some((l, r)) => (l.trim(), Some(sv_default_to_cpp(r.trim()))),
+            None => (s, None),
+        };
+        let mut toks = decl_part.rsplitn(2, char::is_whitespace);
+        let fname = toks.next()?.trim().to_string();
+        let fty_s = toks.next()?.trim();
+        if fname.is_empty() || fty_s.is_empty() {
+            continue;
+        }
+        let ty = parse_sv_property_type(fty_s, &empty_enums);
+        fields.push(StructFieldDecl {
+            name: fname,
+            ty,
+            default_expr: def_expr,
+        });
+    }
+    Some(StructDecl {
+        name,
+        packed,
+        fields,
+    })
+}
+
+fn sv_default_to_cpp(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with('"') && t.ends_with('"') {
+        return t.to_string();
+    }
+    if let Ok((val, _w, signed)) = crv_parser::parse_sv_literal(t) {
+        if signed {
+            return format!("{val}");
+        }
+        return if val >= 16 {
+            format!("0x{val:X}U")
+        } else {
+            format!("{val}U")
+        };
+    }
+    t.to_string()
+}
+
+fn parse_dpi_decl(raw: &str, is_export: bool) -> Option<DpiDecl> {
+    let s = raw.trim().trim_end_matches(';').trim();
+    // e.g. `import "DPI-C" [pure|context] [c_name =] function int sv_fn(input int a, input int b)`
+    // or   `export "DPI-C" [c_name =] function sv_fn`
+    let after_dpi = s.split_once("\"DPI-C\"")?.1.trim();
+    let mut rem = after_dpi;
+    for kw in ["pure", "context"] {
+        if let Some(r) = rem.strip_prefix(kw) {
+            if r.starts_with(char::is_whitespace) {
+                rem = r.trim();
+            }
+        }
+    }
+    let mut explicit_c_name: Option<String> = None;
+    if let Some((lhs, rhs)) = rem.split_once('=') {
+        let lhs_t = lhs.trim();
+        if !lhs_t.contains(' ') && !lhs_t.is_empty() {
+            explicit_c_name = Some(lhs_t.to_string());
+            rem = rhs.trim();
+        }
+    }
+    let rem = rem
+        .strip_prefix("function")
+        .or_else(|| rem.strip_prefix("task"))?
+        .trim();
+    if is_export && !rem.contains('(') {
+        let sv_name = rem.trim().to_string();
+        let c_name = explicit_c_name.unwrap_or_else(|| sv_name.clone());
+        return Some(DpiDecl {
+            is_export: true,
+            c_name,
+            sv_name,
+            return_type: "void".into(),
+            params: Vec::new(),
+        });
+    }
+    let lp = rem.find('(')?;
+    let rp = rem.rfind(')')?;
+    let head = rem[..lp].trim();
+    let params_str = rem[lp + 1..rp].trim();
+    let mut parts: Vec<&str> = head.split_whitespace().collect();
+    let sv_name = parts.pop()?.to_string();
+    let ret_sv = parts.join(" ");
+    let return_type = sv_simple_type_to_cpp(&ret_sv);
+    let c_name = explicit_c_name.unwrap_or_else(|| sv_name.clone());
+    let mut params = Vec::new();
+    if !params_str.is_empty() {
+        for p in params_str.split(',') {
+            let pt = p.trim();
+            if pt.is_empty() {
+                continue;
+            }
+            let pt = pt
+                .strip_prefix("input ")
+                .or_else(|| pt.strip_prefix("output "))
+                .or_else(|| pt.strip_prefix("inout "))
+                .unwrap_or(pt)
+                .trim();
+            let mut ptoks: Vec<&str> = pt.split_whitespace().collect();
+            if let Some(pname) = ptoks.pop() {
+                let pty_sv = ptoks.join(" ");
+                let pty_cpp = if p.trim().starts_with("output ") || p.trim().starts_with("inout ") {
+                    format!("{}*", sv_simple_type_to_cpp(&pty_sv))
+                } else {
+                    sv_simple_type_to_cpp(&pty_sv)
+                };
+                params.push((pty_cpp, pname.to_string()));
+            }
+        }
+    }
+    Some(DpiDecl {
+        is_export,
+        c_name,
+        sv_name,
+        return_type,
+        params,
+    })
+}
+
+fn sv_simple_type_to_cpp(sv_ty: &str) -> String {
+    match sv_ty.trim() {
+        "" | "void" => "void".into(),
+        "bit" => "bool".into(),
+        "byte" => "int8_t".into(),
+        "byte unsigned" => "uint8_t".into(),
+        "shortint" => "int16_t".into(),
+        "shortint unsigned" => "uint16_t".into(),
+        "int" | "integer" => "int32_t".into(),
+        "int unsigned" => "uint32_t".into(),
+        "longint" => "int64_t".into(),
+        "longint unsigned" => "uint64_t".into(),
+        "real" => "double".into(),
+        "string" => "const char*".into(),
+        "chandle" => "void*".into(),
+        other => {
+            if other.starts_with("bit") || other.starts_with("logic") {
+                "uint32_t".into()
+            } else {
+                other.to_string()
             }
         }
     }
@@ -759,10 +1068,32 @@ fn parse_tlm_port_decl(name: &str, pty: &str) -> Option<TlmPortDecl> {
             kind: TlmPortKind::AnalysisExport,
             item_type: item_ty,
         })
+    } else if pty.starts_with("uvm_tlm_analysis_fifo") {
+        Some(TlmPortDecl {
+            name: name.to_string(),
+            kind: TlmPortKind::AnalysisFifo,
+            item_type: item_ty,
+        })
     } else if pty.starts_with("uvm_seq_item_pull_port") {
         Some(TlmPortDecl {
             name: name.to_string(),
             kind: TlmPortKind::SeqItemPullPort,
+            item_type: item_ty,
+        })
+    } else if pty.starts_with("uvm_tlm_b_initiator_socket")
+        || pty.starts_with("uvm_tlm_nb_initiator_socket")
+    {
+        Some(TlmPortDecl {
+            name: name.to_string(),
+            kind: TlmPortKind::Tlm2InitiatorSocket,
+            item_type: item_ty,
+        })
+    } else if pty.starts_with("uvm_tlm_b_target_socket")
+        || pty.starts_with("uvm_tlm_nb_target_socket")
+    {
+        Some(TlmPortDecl {
+            name: name.to_string(),
+            kind: TlmPortKind::Tlm2TargetSocket,
             item_type: item_ty,
         })
     } else {
@@ -809,14 +1140,28 @@ fn extract_cst_method_bodies(
                 continue;
             };
             let mname = tree.bare_text(nm).trim().to_string();
-            if matches!(
-                mname.as_str(),
-                "new" | "build" | "build_phase" | "connect_phase" | "do_copy" | "do_compare"
-            ) {
+            if matches!(mname.as_str(), "new" | "build" | "do_copy" | "do_compare") {
                 continue;
             }
             if let Some(body_node) = tree.child(ch, SyntaxKind::Body) {
-                let ops = lower_stmt_children(tree, body_node, clocking_names);
+                let mut ops = lower_stmt_children(tree, body_node, clocking_names);
+                if mname == "build_phase" {
+                    // Keep only explicit config_db / factory override ops in build_phase (subcomp creation is auto-emitted)
+                    ops.retain(|op| {
+                        matches!(
+                            op,
+                            SchedOp::ConfigDbSet { .. }
+                                | SchedOp::ConfigDbGet { .. }
+                                | SchedOp::FactoryTypeOverride { .. }
+                                | SchedOp::FactoryInstOverride { .. }
+                        )
+                    });
+                } else if mname == "connect_phase" {
+                    // TLM .connect() lines are emitted from cls.tlm_connections; keep non-connect ops
+                    ops.retain(|op| {
+                        !matches!(op, SchedOp::Call { stmt } if stmt.contains(".connect(") || stmt.starts_with("super.connect_phase"))
+                    });
+                }
                 if !ops.is_empty() {
                     map.insert(mname, ops);
                 }
@@ -824,6 +1169,264 @@ fn extract_cst_method_bodies(
         }
     }
     map
+}
+
+#[allow(clippy::type_complexity)]
+fn extract_cst_method_sigs(
+    tree: &Tree,
+    cls_node: NodeId,
+) -> HashMap<String, (bool, bool, Option<String>, Vec<(String, String)>)> {
+    let mut map = HashMap::new();
+    for ch in tree.children(cls_node) {
+        let k = tree.kind(ch);
+        if matches!(
+            k,
+            SyntaxKind::FunctionDecl | SyntaxKind::TaskDecl | SyntaxKind::MethodPrototype
+        ) {
+            let Some(nm) = tree.child(ch, SyntaxKind::Name) else {
+                continue;
+            };
+            let mname = tree.bare_text(nm).trim().to_string();
+            if mname == "new" {
+                continue;
+            }
+            let raw = tree.text(ch);
+            let header = raw.split(';').next().unwrap_or(&raw).trim();
+            let is_pure =
+                header.starts_with("pure ") || header.split_whitespace().any(|w| w == "pure");
+            let is_task = k == SyntaxKind::TaskDecl
+                || (k == SyntaxKind::MethodPrototype
+                    && header.split_whitespace().any(|w| w == "task"));
+            let ret_type = if is_task {
+                Some("void".into())
+            } else {
+                let after_fn = header
+                    .split_once("function")
+                    .map(|x| x.1.trim())
+                    .unwrap_or("");
+                let before_name = after_fn
+                    .split_once(&mname)
+                    .map(|x| x.0.trim())
+                    .unwrap_or("");
+                let clean = before_name
+                    .strip_prefix("automatic")
+                    .or_else(|| before_name.strip_prefix("static"))
+                    .unwrap_or(before_name)
+                    .trim();
+                Some(sv_simple_type_to_cpp(clean))
+            };
+            let mut params = Vec::new();
+            if let (Some(lp), Some(rp)) = (header.find('('), header.rfind(')')) {
+                let ps = header[lp + 1..rp].trim();
+                if !ps.is_empty() {
+                    for p in ps.split(',') {
+                        let pt = p
+                            .trim()
+                            .strip_prefix("input ")
+                            .or_else(|| p.trim().strip_prefix("output "))
+                            .unwrap_or(p.trim())
+                            .trim();
+                        let mut toks: Vec<&str> = pt.split_whitespace().collect();
+                        if let Some(pname) = toks.pop() {
+                            let pty = sv_simple_type_to_cpp(&toks.join(" "));
+                            params.push((pty, pname.to_string()));
+                        }
+                    }
+                }
+            }
+            map.insert(mname, (is_pure, is_task, ret_type, params));
+        }
+    }
+    map
+}
+
+fn extract_cst_fields(
+    tree: &Tree,
+    cls_node: NodeId,
+    enum_widths: &HashMap<String, u32>,
+    struct_names: &HashSet<String>,
+) -> Vec<FieldDecl> {
+    let mut fields = Vec::new();
+    for ch in tree.children(cls_node) {
+        if tree.kind(ch) != SyntaxKind::DataDecl {
+            continue;
+        }
+        let raw_decl = tree.text(ch);
+        let is_randc = raw_decl.split_whitespace().any(|w| w == "randc");
+        let is_rand = is_randc || raw_decl.split_whitespace().any(|w| w == "rand");
+        let Some(dt_node) = tree.child(ch, SyntaxKind::DataType) else {
+            continue;
+        };
+        let dt_txt = tree.text(dt_node);
+        for d in tree.children(ch) {
+            if tree.kind(d) != SyntaxKind::Declarator {
+                continue;
+            }
+            let Some(nm) = tree.child(d, SyntaxKind::Name) else {
+                continue;
+            };
+            let fname = tree.bare_text(nm).trim().to_string();
+            let mut ty = parse_sv_property_type_with_structs(&dt_txt, enum_widths, struct_names);
+            if let Some(dim) = tree.child(d, SyntaxKind::Dim) {
+                let dim_s = tree.text(dim);
+                ty = wrap_sv_aggregate_dim(ty, &dim_s, enum_widths, struct_names);
+            }
+            fields.push(FieldDecl {
+                name: fname,
+                ty,
+                is_rand,
+                is_randc,
+                ops: FieldOps::default(),
+                ral_meta: None,
+                macro_use: None,
+            });
+        }
+    }
+    fields
+}
+
+/// IEEE 1800-2023 §8.26: validate interface class member restrictions and concrete implementation
+/// of all inherited pure virtual methods.
+fn validate_interface_classes(
+    module: &IrModule,
+    cst_classes: &HashMap<String, (&Tree, NodeId)>,
+) -> Result<(), SvccError> {
+    let mut iface_methods: HashMap<&str, Vec<&str>> = HashMap::new();
+    for cls in &module.classes {
+        if cls.role != UvmRole::InterfaceClass {
+            continue;
+        }
+        if let Some(f) = cls.fields.first() {
+            return Err(SvccError::new(
+                "svcc-front-sv/semantic",
+                format!(
+                    "interface class '{}' cannot declare data property '{}' (IEEE 1800-2023 §8.26)",
+                    cls.name, f.name
+                ),
+            ));
+        }
+        if let Some((tree, cls_node)) = cst_classes.get(&cls.name) {
+            for ch in tree.children(*cls_node) {
+                if matches!(
+                    tree.kind(ch),
+                    SyntaxKind::FunctionDecl | SyntaxKind::TaskDecl
+                ) {
+                    let mname = tree
+                        .child(ch, SyntaxKind::Name)
+                        .map(|n| tree.bare_text(n).trim().to_string())
+                        .unwrap_or_default();
+                    return Err(SvccError::new(
+                        "svcc-front-sv/semantic",
+                        format!(
+                            "interface class '{}' cannot declare non-pure method '{}' (IEEE 1800-2023 §8.26)",
+                            cls.name, mname
+                        ),
+                    ));
+                }
+            }
+        }
+        let req: Vec<&str> = cls.methods.iter().map(|m| m.name.as_str()).collect();
+        iface_methods.insert(cls.name.as_str(), req);
+    }
+
+    let class_by_name: HashMap<&str, &ClassDecl> = module
+        .classes
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+    for cls in &module.classes {
+        if cls.role == UvmRole::InterfaceClass || cls.implements.is_empty() {
+            continue;
+        }
+        // Abstract (`virtual class`) classes may defer implementing pure virtuals (§8.26.4).
+        let is_virtual_class = cst_classes.get(&cls.name).is_some_and(|(tree, node)| {
+            let hdr = tree.text(*node);
+            hdr.split(';')
+                .next()
+                .unwrap_or("")
+                .trim_start()
+                .starts_with("virtual ")
+        });
+        if is_virtual_class {
+            continue;
+        }
+        let mut defined: HashSet<&str> = HashSet::new();
+        let mut cur: Option<&ClassDecl> = Some(cls);
+        let mut depth = 0usize;
+        while let Some(c) = cur {
+            if depth > 16 {
+                break;
+            }
+            depth += 1;
+            for m in &c.methods {
+                if !m.is_pure_virtual {
+                    defined.insert(m.name.as_str());
+                }
+            }
+            cur = c
+                .base_class
+                .as_deref()
+                .and_then(|b| class_by_name.get(b).copied());
+        }
+        for imp in &cls.implements {
+            if let Some(reqs) = iface_methods.get(imp.as_str()) {
+                for &mname in reqs {
+                    if !defined.contains(mname) {
+                        return Err(SvccError::new(
+                            "svcc-front-sv/semantic",
+                            format!(
+                                "class '{}' implementing interface class '{}' must implement pure virtual method '{}' (IEEE 1800-2023 §8.26)",
+                                cls.name, imp, mname
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// IEEE 1800-2023 §14.12: at most one `default clocking` declaration is legal per scope.
+fn validate_duplicate_default_clockings(trees: &[Tree]) -> Result<(), SvccError> {
+    fn check_scope(tree: &Tree, scope: NodeId) -> Result<(), SvccError> {
+        let mut default_count = 0usize;
+        for ch in tree.children(scope) {
+            match tree.kind(ch) {
+                SyntaxKind::ClockingDecl => {
+                    let hdr = tree.text(ch);
+                    let first = hdr.split_whitespace().next().unwrap_or("");
+                    if first == "default" {
+                        default_count += 1;
+                        if default_count > 1 {
+                            let scope_name = tree
+                                .child(scope, SyntaxKind::Name)
+                                .map(|n| tree.bare_text(n).trim().to_string())
+                                .unwrap_or_else(|| "<scope>".into());
+                            return Err(SvccError::new(
+                                "svcc-front-sv/semantic",
+                                format!(
+                                    "duplicate 'default clocking' declaration in scope '{scope_name}' (IEEE 1800-2023 §14.12)"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                SyntaxKind::ModuleDecl
+                | SyntaxKind::InterfaceDecl
+                | SyntaxKind::ProgramDecl
+                | SyntaxKind::CheckerDecl => {
+                    check_scope(tree, ch)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    for tree in trees {
+        check_scope(tree, tree.root)?;
+    }
+    Ok(())
 }
 
 fn lower_stmt_children(
@@ -923,6 +1526,20 @@ fn lower_single_stmt(
                 }
             }
         }
+        SyntaxKind::ReturnStmt => {
+            let txt = tree
+                .text(stmt)
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .to_string();
+            let expr = txt
+                .strip_prefix("return")
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty())
+                .map(sv_default_to_cpp);
+            out.push(SchedOp::Return { expr });
+        }
         SyntaxKind::ExprStmt => {
             let txt = tree
                 .text(stmt)
@@ -933,7 +1550,104 @@ fn lower_single_stmt(
             if txt.is_empty() {
                 return;
             }
-            if let Some(inner) = txt
+            if let Some((ph, rest)) = txt.split_once(".raise_objection(") {
+                let desc = rest.trim_end_matches(')').trim().to_string();
+                out.push(SchedOp::RaiseObjection {
+                    phase: ph.trim().to_string(),
+                    desc,
+                });
+            } else if let Some((ph, rest)) = txt.split_once(".drop_objection(") {
+                let desc = rest.trim_end_matches(')').trim().to_string();
+                out.push(SchedOp::DropObjection {
+                    phase: ph.trim().to_string(),
+                    desc,
+                });
+            } else if let Some((ph_part, rest)) = txt.split_once(".set_drain_time(") {
+                let phase = ph_part
+                    .split('.')
+                    .next()
+                    .unwrap_or("phase")
+                    .trim()
+                    .to_string();
+                let inner = rest.trim_end_matches(')');
+                let time_part = inner.split(',').nth(1).unwrap_or("0").trim();
+                let digits: String = time_part
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                let ns = digits.parse::<u64>().unwrap_or(0);
+                out.push(SchedOp::SetDrainTimeNs { phase, ns });
+            } else if let Some(op) = parse_config_db_stmt(&txt) {
+                out.push(op);
+            } else if let Some(op) = parse_factory_override_stmt(&txt) {
+                out.push(op);
+            } else if let Some(inner) = txt
+                .strip_prefix("seq_item_port.get_next_item(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                out.push(SchedOp::GetNextItem {
+                    item_var: inner.trim().to_string(),
+                });
+            } else if txt.starts_with("seq_item_port.item_done(") {
+                out.push(SchedOp::ItemDone);
+            } else if let Some((seq_v, rest)) = txt.split_once(".start(") {
+                if let Some(seqr) = rest.strip_suffix(')') {
+                    out.push(SchedOp::StartSequence {
+                        seq_var: seq_v.trim().to_string(),
+                        seqr_expr: seqr.trim().to_string(),
+                    });
+                }
+            } else if let Some((sock, rest)) = txt.split_once(".b_transport(") {
+                if let Some(inner) = rest.strip_suffix(')') {
+                    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+                    if parts.len() >= 2 {
+                        let digits: String = parts[1]
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect();
+                        out.push(SchedOp::Tlm2BTransport {
+                            socket: sock.trim().to_string(),
+                            payload: parts[0].to_string(),
+                            delay_ns: digits.parse::<u64>().unwrap_or(0),
+                        });
+                    }
+                }
+            } else if let Some((sock, rest)) = txt.split_once(".nb_transport_fw(") {
+                if let Some(inner) = rest.strip_suffix(')') {
+                    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+                    if parts.len() >= 3 {
+                        let digits: String = parts[2]
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect();
+                        out.push(SchedOp::Tlm2NbTransportFw {
+                            socket: sock.trim().to_string(),
+                            payload: parts[0].to_string(),
+                            phase: parts[1].to_string(),
+                            delay_ns: digits.parse::<u64>().unwrap_or(0),
+                        });
+                    }
+                }
+            } else if let Some((sock, rest)) = txt.split_once(".invalidate_direct_mem_ptr(") {
+                if let Some(inner) = rest.strip_suffix(')') {
+                    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+                    if parts.len() >= 2 {
+                        let lo = crv_parser::parse_sv_literal(parts[0])
+                            .ok()
+                            .map(|v| v.0 as u64)
+                            .unwrap_or(0);
+                        let hi = crv_parser::parse_sv_literal(parts[1])
+                            .ok()
+                            .map(|v| v.0 as u64)
+                            .unwrap_or(0);
+                        out.push(SchedOp::Tlm2InvalidateDmi {
+                            socket: sock.trim().to_string(),
+                            start_addr: lo,
+                            end_addr: hi,
+                        });
+                    }
+                }
+            } else if let Some(inner) = txt
                 .strip_prefix("start_item(")
                 .and_then(|s| s.strip_suffix(')'))
             {
@@ -965,6 +1679,24 @@ fn lower_single_stmt(
                         port: port.trim().to_string(),
                         expr: arg.trim().to_string(),
                     });
+                }
+            } else if txt.contains("::type_id::create(") && txt.contains('=') {
+                if let Some((lhs, rhs)) = txt.split_once('=') {
+                    if let Some((cls_nm, rest)) = rhs.trim().split_once("::type_id::create(") {
+                        let inst = rest
+                            .trim_end_matches(')')
+                            .split(',')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .trim_matches('"')
+                            .to_string();
+                        out.push(SchedOp::CreateObject {
+                            target_var: lhs.trim().to_string(),
+                            class_name: cls_nm.trim().to_string(),
+                            inst_name: inst,
+                        });
+                    }
                 }
             } else if let Some((lhs, rhs)) = txt.split_once("<=") {
                 out.push(SchedOp::Assign {
@@ -1047,6 +1779,7 @@ fn map_uvm_role(uvm: UvmKind, base_name: &str) -> UvmRole {
         "uvm_subscriber" => UvmRole::Subscriber,
         "uvm_test" => UvmRole::Test,
         "uvm_component" => UvmRole::Component,
+        "uvm_callback" => UvmRole::Callback,
         "uvm_object" | "uvm_transaction" => UvmRole::Object,
         _ => UvmRole::PlainClass,
     }
@@ -1072,9 +1805,28 @@ fn map_phase_kind(name: &str, sv_phase: SvPhaseKind) -> PhaseKind {
 }
 
 pub fn parse_sv_property_type(raw_ty: &str, enum_widths: &HashMap<String, u32>) -> IrType {
-    let t = raw_ty.trim();
+    parse_sv_property_type_with_structs(raw_ty, enum_widths, &HashSet::new())
+}
+
+fn parse_sv_property_type_with_structs(
+    raw_ty: &str,
+    enum_widths: &HashMap<String, u32>,
+    struct_names: &HashSet<String>,
+) -> IrType {
+    // `sv-semantic` formats unpacked arrays with a `$` separator before unpacked dimensions
+    // (e.g. `int$[]`, `bit[7:0]$[$]`, `int$[string]`). Strip the unpacked suffix here so the
+    // element type parses cleanly before `wrap_sv_aggregate_dim` wraps it.
+    let t = raw_ty.split('$').next().unwrap_or(raw_ty).trim();
     if let Some(&ew) = enum_widths.get(t) {
         return IrType::enum_ty(t, ew);
+    }
+    if struct_names.contains(t) {
+        return IrType {
+            kind: ScalarKind::StructRef(t.to_string()),
+            width: 0,
+            signed: false,
+            is_four_state: false,
+        };
     }
     if t == "string" {
         return IrType {
@@ -1197,15 +1949,16 @@ fn extract_cst_extends(tree: &Tree, cls_node: NodeId) -> (Option<String>, Option
     let Some((_, after)) = header.split_once("extends") else {
         return (None, None);
     };
-    let base = after
+    let before_impl = after.split("implements").next().unwrap_or(after);
+    let base = before_impl
         .trim()
         .split(['#', '(', ' ', '\n', '\t'])
         .next()
         .unwrap_or("")
         .trim()
         .to_string();
-    let item = if let (Some(lp), Some(rp)) = (after.find("#("), after.rfind(')')) {
-        let param = after[lp + 2..rp]
+    let item = if let (Some(lp), Some(rp)) = (before_impl.find("#("), before_impl.rfind(')')) {
+        let param = before_impl[lp + 2..rp]
             .split(',')
             .next()
             .unwrap_or("")
@@ -1216,6 +1969,215 @@ fn extract_cst_extends(tree: &Tree, cls_node: NodeId) -> (Option<String>, Option
         None
     };
     ((!base.is_empty()).then_some(base), item)
+}
+
+fn extract_cst_type_params(tree: &Tree, cls_node: NodeId) -> Vec<(String, Option<String>)> {
+    let raw = tree.text(cls_node);
+    let Some(header) = raw.split(';').next() else {
+        return Vec::new();
+    };
+    let before_ext = header
+        .split("extends")
+        .next()
+        .unwrap_or(header)
+        .split("implements")
+        .next()
+        .unwrap_or(header);
+    let Some(lp) = before_ext.find("#(") else {
+        return Vec::new();
+    };
+    let Some(rp) = before_ext.rfind(')') else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in before_ext[lp + 2..rp].split(',') {
+        let p = part.trim();
+        if let Some(rest) = p.strip_prefix("type ") {
+            if let Some((nm, def)) = rest.split_once('=') {
+                out.push((nm.trim().to_string(), Some(def.trim().to_string())));
+            } else {
+                out.push((rest.trim().to_string(), None));
+            }
+        }
+    }
+    out
+}
+
+fn extract_cst_implements(tree: &Tree, cls_node: NodeId) -> Vec<String> {
+    let raw = tree.text(cls_node);
+    let Some(header) = raw.split(';').next() else {
+        return Vec::new();
+    };
+    let Some((_, after)) = header.split_once("implements") else {
+        return Vec::new();
+    };
+    after
+        .split(',')
+        .map(|s| s.split('#').next().unwrap_or(s).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn property_unpacked_dims(cst_cls: Option<(&Tree, NodeId)>, prop_name: &str) -> Option<String> {
+    let (tree, cls_node) = cst_cls?;
+    for ch in tree.children(cls_node) {
+        if tree.kind(ch) == SyntaxKind::DataDecl {
+            for d in tree.children(ch) {
+                if tree.kind(d) == SyntaxKind::Declarator {
+                    let matches = tree
+                        .child(d, SyntaxKind::Name)
+                        .is_some_and(|nm| tree.bare_text(nm).trim() == prop_name);
+                    if matches {
+                        if let Some(dim) = tree.child(d, SyntaxKind::Dim) {
+                            return Some(tree.text(dim).trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn wrap_sv_aggregate_dim(
+    elem_ty: IrType,
+    dim_raw: &str,
+    enum_widths: &HashMap<String, u32>,
+    struct_names: &HashSet<String>,
+) -> IrType {
+    let inner = dim_raw
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .map(str::trim)
+        .unwrap_or("");
+    if inner.is_empty() {
+        IrType {
+            kind: ScalarKind::DynamicArray(Box::new(elem_ty)),
+            width: 0,
+            signed: false,
+            is_four_state: false,
+        }
+    } else if inner == "$" || inner.starts_with("$:") {
+        IrType {
+            kind: ScalarKind::Queue(Box::new(elem_ty)),
+            width: 0,
+            signed: false,
+            is_four_state: false,
+        }
+    } else {
+        let key_ty = if inner == "*" {
+            IrType::bitvec(32, true)
+        } else {
+            parse_sv_property_type_with_structs(inner, enum_widths, struct_names)
+        };
+        IrType {
+            kind: ScalarKind::AssocArray {
+                key: Box::new(key_ty),
+                val: Box::new(elem_ty),
+            },
+            width: 0,
+            signed: false,
+            is_four_state: false,
+        }
+    }
+}
+
+fn parse_config_db_stmt(txt: &str) -> Option<SchedOp> {
+    let s = txt
+        .strip_prefix("void'(")
+        .and_then(|r| r.strip_suffix(')'))
+        .unwrap_or(txt)
+        .trim();
+    let rest = s.strip_prefix("uvm_config_db")?.trim();
+    let rest = rest.strip_prefix("#(")?;
+    let (ty_raw, after_ty) = rest.split_once(")::")?;
+    let cpp_ty = sv_simple_type_to_cpp(ty_raw.trim());
+    if let Some(args_s) = after_ty
+        .strip_prefix("set(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = args_s.split(',').map(str::trim).collect();
+        if parts.len() >= 4 {
+            return Some(SchedOp::ConfigDbSet {
+                value_type: cpp_ty,
+                inst_path: parts[1].trim_matches('"').to_string(),
+                field: parts[2].trim_matches('"').to_string(),
+                value_expr: sv_default_to_cpp(parts[3]),
+            });
+        }
+    } else if let Some(args_s) = after_ty
+        .strip_prefix("get(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = args_s.split(',').map(str::trim).collect();
+        if parts.len() >= 4 {
+            return Some(SchedOp::ConfigDbGet {
+                value_type: cpp_ty,
+                inst_path: parts[1].trim_matches('"').to_string(),
+                field: parts[2].trim_matches('"').to_string(),
+                target_var: parts[3].to_string(),
+            });
+        }
+    }
+    None
+}
+
+fn parse_factory_override_stmt(txt: &str) -> Option<SchedOp> {
+    if let Some(inner) = txt
+        .strip_prefix("set_type_override_by_type(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() >= 2 {
+            let orig = parts[0].split("::").next()?.trim().to_string();
+            let ovr = parts[1].split("::").next()?.trim().to_string();
+            return Some(SchedOp::FactoryTypeOverride {
+                orig_type: orig,
+                override_type: ovr,
+            });
+        }
+    }
+    if let Some(inner) = txt
+        .strip_prefix("set_inst_override_by_type(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() >= 3 {
+            let path = parts[0].trim_matches('"').to_string();
+            let orig = parts[1].split("::").next()?.trim().to_string();
+            let ovr = parts[2].split("::").next()?.trim().to_string();
+            return Some(SchedOp::FactoryInstOverride {
+                orig_type: orig,
+                override_type: ovr,
+                inst_path: path,
+            });
+        }
+    }
+    if let Some((orig_part, rest)) = txt.split_once("::type_id::set_type_override(") {
+        if let Some(inner) = rest.strip_suffix(')') {
+            let ovr = inner.split("::").next()?.trim().to_string();
+            return Some(SchedOp::FactoryTypeOverride {
+                orig_type: orig_part.trim().to_string(),
+                override_type: ovr,
+            });
+        }
+    }
+    if let Some((orig_part, rest)) = txt.split_once("::type_id::set_inst_override(") {
+        if let Some(inner) = rest.strip_suffix(')') {
+            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+            if parts.len() >= 2 {
+                let ovr = parts[0].split("::").next()?.trim().to_string();
+                let path = parts[1].trim_matches('"').to_string();
+                return Some(SchedOp::FactoryInstOverride {
+                    orig_type: orig_part.trim().to_string(),
+                    override_type: ovr,
+                    inst_path: path,
+                });
+            }
+        }
+    }
+    None
 }
 
 fn extract_class_provenance(

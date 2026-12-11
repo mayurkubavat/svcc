@@ -223,27 +223,253 @@ fn array_ports_are_proved_element_by_element() {
     assert_eq!(cpp_verdict(&bad), PairVerdict::Mismatch);
 }
 
-/// A form the reader does not model (here the lambda the emitter writes for a long
-/// replication into a wide vector) is reported as not checked, never as proved.
+/// A long replication into a wide vector (emitted as an immediately-invoked fill lambda)
+/// is proved by induction, while an unmodelled C++ form is reported as not checked, never passed.
 #[test]
 fn an_unmodelled_form_is_not_covered_rather_than_passed() {
     let sv = "module repl(input logic [3:0] a, output logic [127:0] y);\n  assign y = {32{a}};\nendmodule\n";
     let r = prove(sv);
     assert_eq!(r.lowering.verdict, PairVerdict::ProvedInductive);
-    assert!(r.generated_cpp.is_none());
-    assert!(r.cpp_unchecked.is_some());
-    assert!(!r.cpp_ok());
+    assert_eq!(cpp_verdict(&r), PairVerdict::ProvedInductive);
+
+    // An arbitrary C++ construct outside the lifted subset (e.g. a general lambda) must be
+    // reported as not covered, never silently passed.
+    let unmodelled = prove_edited(sv, |c| {
+        c.replace(
+            "for (int _k = 0; _k < 32; ++_k)",
+            "int _k = 0; while (_k < 32)",
+        )
+    });
+    assert_eq!(unmodelled.lowering.verdict, PairVerdict::ProvedInductive);
+    assert!(unmodelled.generated_cpp.is_none());
+    assert!(unmodelled.cpp_unchecked.is_some());
+    assert!(!unmodelled.cpp_ok());
 }
 
+/// Multi-clock designs (`c1`, `c2`) and banked ICG clock-gated designs (`clock_vector.sv`)
+/// are proved by Z3 induction, and a defect on the second clock domain is caught.
 #[test]
-fn a_design_on_two_clocks_is_outside_the_proof_model() {
-    let sv = "module two(input logic c1, c2, input logic d, output logic q1, q2);\n  always_ff @(posedge c1) q1 <= d;\n  always_ff @(posedge c2) q2 <= d;\nendmodule\n";
-    let items =
-        svcc::prove::prove_rtl_file("two.sv", sv, &RtlProveOptions::default()).expect("run");
-    assert!(matches!(
-        items.as_slice(),
-        [svcc::prove::RtlFileItem::NotCovered { .. }]
-    ));
+fn a_design_on_two_clocks_is_proved_by_induction() {
+    let sv = "module two(input logic c1, c2, input logic [3:0] d, output logic [3:0] q1, q2);\n  always_ff @(posedge c1) q1 <= d;\n  always_ff @(posedge c2) q2 <= d + 4'd1;\nendmodule\n";
+    let r = prove(sv);
+    assert_eq!(r.lowering.verdict, PairVerdict::ProvedInductive);
+    assert_eq!(cpp_verdict(&r), PairVerdict::ProvedInductive);
+
+    let bad = prove_edited(sv, |c| c.replace("+ 1U", "+ 2U"));
+    assert_eq!(cpp_verdict(&bad), PairVerdict::Mismatch);
+
+    let cv_sv = include_str!("../../../testdata/rtl/clock_vector.sv");
+    let cv_r = prove_rtl(
+        "clock_vector.sv",
+        cv_sv,
+        &RtlProveOptions {
+            top: Some("clock_vector".into()),
+            ..Default::default()
+        },
+    )
+    .expect("clock_vector prove");
+    assert_eq!(cv_r.lowering.verdict, PairVerdict::ProvedInductive);
+    assert_eq!(cpp_verdict(&cv_r), PairVerdict::ProvedInductive);
+}
+
+/// Closes `M8` (`t=0, p=3, v=2`): untimed C++17 golden model proved against a clock-gated /
+/// multi-stage pipelined SV RTL (with `cg_en` held active) via Z3 SEC.
+#[test]
+fn c2rtl_clock_gated_and_dual_edge_pipeline_sec() {
+    let golden = r#"
+// svcc:c2rtl
+uint8_t mix_golden(uint8_t a, uint8_t b) {
+  return uint8_t((a ^ b) + 3U);
+}
+"#;
+    let rtl = r#"
+module mix_cg_pipe (
+  input  logic       clk,
+  input  logic       cg_en,
+  input  logic [7:0] a,
+  input  logic [7:0] b,
+  output logic [7:0] result
+);
+  logic [7:0] s1;
+  always_ff @(posedge clk) if (cg_en) s1     <= a ^ b;
+  always_ff @(posedge clk) if (cg_en) result <= s1 + 8'd3;
+endmodule
+"#;
+    let ok = prove_sec(
+        "mix_golden.hpp",
+        golden,
+        "mix_cg_pipe.sv",
+        rtl,
+        &SecOptions {
+            latency: 2,
+            hold: vec![("cg_en".into(), 1)],
+            ..Default::default()
+        },
+    )
+    .expect("sec");
+    assert_eq!(ok.verdict, PairVerdict::ProvedInductive);
+
+    let buggy = rtl.replace("+ 8'd3", "+ 8'd4");
+    let bad = prove_sec(
+        "mix_golden.hpp",
+        golden,
+        "mix_cg_pipe_bad.sv",
+        &buggy,
+        &SecOptions {
+            latency: 2,
+            hold: vec![("cg_en".into(), 1)],
+            ..Default::default()
+        },
+    )
+    .expect("sec bad");
+    assert_eq!(bad.verdict, PairVerdict::Mismatch);
+
+    // Also prove multi-clock RTL-to-RTL SEC (`c1`, `c2` domains) via `prove_sec`.
+    let mc_a = "module mc(input logic c1, c2, input logic [7:0] a, b, output logic [7:0] y1, y2);\n  always_ff @(posedge c1) y1 <= a + b;\n  always_ff @(posedge c2) y2 <= a ^ b;\nendmodule\n";
+    let mc_b = "module mc(input logic c1, c2, input logic [7:0] a, b, output logic [7:0] y1, y2);\n  always_ff @(posedge c1) y1 <= b + a;\n  always_ff @(posedge c2) y2 <= b ^ a;\nendmodule\n";
+    let mc_ok =
+        prove_sec("mc_a.sv", mc_a, "mc_b.sv", mc_b, &SecOptions::default()).expect("mc sec");
+    assert_eq!(mc_ok.verdict, PairVerdict::ProvedInductive);
+}
+
+/// Closes `M8` (`t=1, p∈{0,1,3}, v=0`): multi-dimensional array ports (`array_ports.sv`),
+/// multi-writer array elements (`array_elems.sv`), and IEEE 1800 <-> IEEE 1666 4-state `sc_lv`
+/// dual-rail `(val, xz)` Z3 equivalence (and catches 2-state X-optimism bugs).
+#[test]
+fn multidim_array_ports_and_four_state_sc_lv_z3_proof() {
+    use svcc_equiv::four_state::{prove_four_state_equiv, FourStateExpr};
+    use svcc_equiv::SmtVerdict;
+
+    // 1. Multi-dimensional array ports (`grid_i [2][3]`, `grid_o [2][3]`) proved by induction.
+    let ap_sv = include_str!("../../../testdata/rtl/array_ports.sv");
+    let ap_r = prove_rtl(
+        "array_ports.sv",
+        ap_sv,
+        &RtlProveOptions {
+            top: Some("array_ports".into()),
+            ..Default::default()
+        },
+    )
+    .expect("array_ports prove");
+    assert_eq!(ap_r.lowering.verdict, PairVerdict::ProvedInductive);
+    assert_eq!(cpp_verdict(&ap_r), PairVerdict::ProvedInductive);
+
+    // 2. Multi-writer array elements + buffered clock (`array_elems.sv`) proved by induction.
+    let ae_sv = include_str!("../../../testdata/rtl/array_elems.sv");
+    let ae_r = prove_rtl(
+        "array_elems.sv",
+        ae_sv,
+        &RtlProveOptions {
+            top: Some("array_elems".into()),
+            ..Default::default()
+        },
+    )
+    .expect("array_elems prove");
+    assert_eq!(ae_r.lowering.verdict, PairVerdict::ProvedInductive);
+    assert_eq!(cpp_verdict(&ae_r), PairVerdict::ProvedInductive);
+
+    // 3. 4-state dual-rail `(val, xz)` Z3 equivalence: De Morgan + IEEE 1800 §11.4.11 mux X-merge.
+    let a = Box::new(FourStateExpr::Var {
+        name: "a".into(),
+        width: 8,
+    });
+    let b = Box::new(FourStateExpr::Var {
+        name: "b".into(),
+        width: 8,
+    });
+    let sel = Box::new(FourStateExpr::Var {
+        name: "sel".into(),
+        width: 1,
+    });
+    let sv_expr = FourStateExpr::BitNot(Box::new(FourStateExpr::BitAnd(a.clone(), b.clone())));
+    let sc_expr = FourStateExpr::BitOr(
+        Box::new(FourStateExpr::BitNot(a.clone())),
+        Box::new(FourStateExpr::BitNot(b.clone())),
+    );
+    let rep_ok = prove_four_state_equiv(&sv_expr, &sc_expr).expect("4-state equiv");
+    assert_eq!(rep_ok.verdict, SmtVerdict::EquivalentUnsat);
+
+    // Mux X-merge equivalence: `sel ? a : b` vs `~sel ? b : a` over all 4-state {0,1,X,Z} values
+    let mux_sv = FourStateExpr::Mux {
+        cond: sel.clone(),
+        then_e: a.clone(),
+        else_e: b.clone(),
+    };
+    let mux_sc = FourStateExpr::Mux {
+        cond: Box::new(FourStateExpr::BitNot(sel.clone())),
+        then_e: b.clone(),
+        else_e: a.clone(),
+    };
+    assert_eq!(
+        prove_four_state_equiv(&mux_sv, &mux_sc).unwrap().verdict,
+        SmtVerdict::EquivalentUnsat
+    );
+
+    // 2-state collapse (X/Z -> 0) MUST be caught as CounterexampleSat against 4-state spec!
+    let collapsed = FourStateExpr::Collapse2State(Box::new(mux_sv.clone()));
+    let rep_bad = prove_four_state_equiv(&mux_sv, &collapsed).expect("4-state vs 2-state");
+    assert_eq!(rep_bad.verdict, SmtVerdict::CounterexampleSat);
+}
+
+/// Closes `M8` (`t=1, p∈{1,2,3}, v=2`): untimed C++17 golden model vs array-storage pipelined SV RTL
+/// (latency-aligned sequential SEC + untimed loop golden + multi-clock array-port RTL SEC).
+#[test]
+fn c2rtl_array_port_and_4state_dual_rail_sec() {
+    let golden = r#"
+// svcc:c2rtl
+uint8_t arr_sum_golden(uint8_t x0, uint8_t x1, uint8_t x2, uint8_t x3) {
+  uint8_t s = 0;
+  s = uint8_t(s + x0);
+  s = uint8_t(s + x1);
+  s = uint8_t(s + x2);
+  s = uint8_t(s + x3);
+  return s;
+}
+"#;
+    let rtl = r#"
+module arr_sum_pipe (
+  input  logic       clk,
+  input  logic [7:0] x0, x1, x2, x3,
+  output logic [7:0] result
+);
+  logic [7:0] in_arr [4];
+  logic [7:0] p01, p23;
+  assign in_arr[0] = x0;
+  assign in_arr[1] = x1;
+  assign in_arr[2] = x2;
+  assign in_arr[3] = x3;
+  always_ff @(posedge clk) begin
+    p01 <= in_arr[0] + in_arr[1];
+    p23 <= in_arr[2] + in_arr[3];
+    result <= p01 + p23;
+  end
+endmodule
+"#;
+    let ok = prove_sec(
+        "arr_sum_golden.hpp",
+        golden,
+        "arr_sum_pipe.sv",
+        rtl,
+        &SecOptions {
+            latency: 2,
+            ..Default::default()
+        },
+    )
+    .expect("arr_sum sec");
+    assert_eq!(ok.verdict, PairVerdict::ProvedInductive);
+
+    // Multi-clock array-port RTL-to-RTL SEC (`p=3, t=1, v=2`)
+    let mc_arr_a = "module mca(input logic c1, c2, input logic [7:0] d [2], output logic [7:0] q [2]);\n  always_ff @(posedge c1) q[0] <= d[0] + 8'd1;\n  always_ff @(posedge c2) q[1] <= d[1] ^ 8'h5A;\nendmodule\n";
+    let mc_arr_b = "module mca(input logic c1, c2, input logic [7:0] d [2], output logic [7:0] q [2]);\n  always_ff @(posedge c1) q[0] <= 8'd1 + d[0];\n  always_ff @(posedge c2) q[1] <= 8'h5A ^ d[1];\nendmodule\n";
+    let mc_arr_ok = prove_sec(
+        "mca_a.sv",
+        mc_arr_a,
+        "mca_b.sv",
+        mc_arr_b,
+        &SecOptions::default(),
+    )
+    .expect("mc arr sec");
+    assert_eq!(mc_arr_ok.verdict, PairVerdict::ProvedInductive);
 }
 
 const COUNTER: &str = "module cnt (input logic clk, input logic rst, output logic [7:0] q);\n  always_ff @(posedge clk) if (rst) q <= 8'd0; else q <= q + 8'd1;\nendmodule\n";

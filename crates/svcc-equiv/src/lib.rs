@@ -12,6 +12,7 @@
 //! 3. **UCIS 1.0 Coverage Space Isomorphism**:
 //!    Verifies bijective match of covergroups, coverpoints, bin intervals/values, and crosses.
 
+pub mod four_state;
 pub mod pair;
 pub mod sec;
 mod sim_prefalsify;

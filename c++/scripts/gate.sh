@@ -9,7 +9,7 @@ echo "==> [1/4] Installing svlang/sdk to staging prefix for strict find_package(
 PREFIX="${ROOT}/build/_svlang_prefix"
 rm -rf "${PREFIX}"
 cmake --preset release -S "${SVLANG_SDK}" -B "${SVLANG_SDK}/build/release" >/dev/null
-cmake --build "${SVLANG_SDK}/build/release" -j >/dev/null
+cmake --build "${SVLANG_SDK}/build/release" -j "${CMAKE_BUILD_PARALLEL_LEVEL:-4}" >/dev/null
 cmake --install "${SVLANG_SDK}/build/release" --prefix "${PREFIX}" >/dev/null
 
 echo "==> [2/4] Building & testing svcc/c++ in strict installed-svlang Release mode"
@@ -18,11 +18,11 @@ cmake -G Ninja -S "${ROOT}" -B "${ROOT}/build/installed-release" \
   -DCMAKE_PREFIX_PATH="${PREFIX}" \
   -DSVCC_REQUIRE_INSTALLED_SVLANG=ON \
   -DSVCC_ENABLE_WARNINGS_AS_ERRORS=ON
-cmake --build "${ROOT}/build/installed-release" -j
+cmake --build "${ROOT}/build/installed-release" -j "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 ctest --test-dir "${ROOT}/build/installed-release" --output-on-failure
 
 echo "==> [3/4] Building & testing svcc/c++ ASan + UBSan preset"
-(cd "${ROOT}" && cmake --preset asan-ubsan && cmake --build --preset asan-ubsan -j && ctest --preset asan-ubsan --output-on-failure)
+(cd "${ROOT}" && cmake --preset asan-ubsan && cmake --build --preset asan-ubsan -j "${CMAKE_BUILD_PARALLEL_LEVEL:-4}" && ctest --preset asan-ubsan --output-on-failure)
 
 echo "==> [4/4] Running svcc-cpp rtl-prove across ALL 24 testdata/rtl corpus designs + sv2uvm checks"
 SVCC_BIN="${ROOT}/build/installed-release/apps/svcc_cpp/svcc-cpp"

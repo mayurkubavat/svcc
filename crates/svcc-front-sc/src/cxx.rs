@@ -165,6 +165,14 @@ pub(crate) enum Ast {
     Index(Box<Ast>, Box<Ast>),
     /// `(a, b, ...)`: SystemC concatenation, most significant part first.
     Comma(Vec<Ast>),
+    /// Immediately-invoked replication fill lambda emitted for wide SV replications:
+    /// `[&]() { const auto _x = elem; UT _r; for (int _k = 0; _k < count; ++_k) ... return _r; }()`.
+    RepeatIife {
+        elem: Box<Ast>,
+        ret_ty: CTy,
+        count: u32,
+        elem_w: u32,
+    },
 }
 
 impl Ast {
@@ -192,6 +200,7 @@ impl Ast {
                 args.iter().for_each(|a| a.idents(f));
             }
             Ast::Comma(ps) => ps.iter().for_each(|a| a.idents(f)),
+            Ast::RepeatIife { elem, .. } => elem.idents(f),
         }
     }
 }
@@ -609,8 +618,137 @@ impl Parser {
                 self.i += 1;
                 self.paren_body()
             }
+            Some(Tok::P(p)) if p == "[" => self.repeat_iife(),
             _ => self.fail("expected an expression"),
         }
+    }
+
+    /// Parses the replication fill IIFE emitted by `svcc-emit-sc` for wide replications:
+    /// `[&]() { const auto _x = <elem>; <ut> _r; for (int _k = 0; _k < <n>; ++_k) <fill>; return _r; }()`.
+    fn repeat_iife(&mut self) -> Result<Ast, SvccError> {
+        self.expect_p("[")?;
+        self.expect_p("&")?;
+        self.expect_p("]")?;
+        self.expect_p("(")?;
+        self.expect_p(")")?;
+        self.expect_p("{")?;
+
+        // `const auto _x = <elem>;`
+        if !self.eat_id("const") || !self.eat_id("auto") {
+            return self.fail("expected `const auto` in replication lambda");
+        }
+        let x_name = self.ident()?;
+        self.expect_p("=")?;
+        let elem = self.expr()?;
+        self.expect_p(";")?;
+
+        // `<ut> _r;`
+        let Some(ret_ty) = self.try_type()? else {
+            return self.fail("expected unsigned SystemC return type in replication lambda");
+        };
+        let r_name = self.ident()?;
+        self.expect_p(";")?;
+
+        // `for (int _k = 0; _k < <n>; ++_k)`
+        if !self.eat_id("for") {
+            return self.fail("expected `for` in replication lambda");
+        }
+        self.expect_p("(")?;
+        let Some(CTy::Int { .. }) = self.try_type()? else {
+            return self.fail("expected int loop variable in replication lambda");
+        };
+        let k_name = self.ident()?;
+        self.expect_p("=")?;
+        match self.expr()? {
+            Ast::Num { v: 0, .. } => {}
+            _ => return self.fail("expected loop start 0 in replication lambda"),
+        }
+        self.expect_p(";")?;
+        let cond = self.expr()?;
+        let count = match cond {
+            Ast::Bin(ref op, ref l, ref r) if op == "<" => match (l.as_ref(), r.as_ref()) {
+                (Ast::Id(k), Ast::Num { v, .. })
+                    if k == &k_name && *v > 0 && *v <= u32::MAX as u64 =>
+                {
+                    *v as u32
+                }
+                _ => return self.fail("expected `<k> < <count>` in replication lambda"),
+            },
+            _ => return self.fail("expected `<k> < <count>` in replication lambda"),
+        };
+        self.expect_p(";")?;
+        self.expect_p("++")?;
+        let k_step = self.ident()?;
+        if k_step != k_name {
+            return self.fail("mismatched loop variable in replication lambda");
+        }
+        self.expect_p(")")?;
+
+        // Body: either `_r[_k] = bool(_x);` (1-bit element)
+        // or `_r.range(_k * <w> + <w-1>, _k * <w>) = _x;` (multi-bit element).
+        let lhs = self.expr()?;
+        self.expect_p("=")?;
+        let rhs = self.expr()?;
+        self.expect_p(";")?;
+        let elem_w = match (&lhs, &rhs) {
+            (Ast::Index(obj, idx), Ast::Cast(CTy::Bool, val))
+                if matches!(obj.as_ref(), Ast::Id(r) if r == &r_name)
+                    && matches!(idx.as_ref(), Ast::Id(k) if k == &k_name)
+                    && matches!(val.as_ref(), Ast::Id(x) if x == &x_name) =>
+            {
+                1u32
+            }
+            (Ast::Method(obj, m, args), Ast::Id(x))
+                if m == "range"
+                    && args.len() == 2
+                    && matches!(obj.as_ref(), Ast::Id(r) if r == &r_name)
+                    && x == &x_name =>
+            {
+                let lo_w = match &args[1] {
+                    Ast::Bin(op, l, r) if op == "*" => match (l.as_ref(), r.as_ref()) {
+                        (Ast::Id(k), Ast::Num { v, .. })
+                            if k == &k_name && *v > 1 && *v <= u32::MAX as u64 =>
+                        {
+                            *v as u32
+                        }
+                        _ => return self.fail("unexpected range lo in replication lambda"),
+                    },
+                    _ => return self.fail("unexpected range lo in replication lambda"),
+                };
+                let hi_ok = match &args[0] {
+                    Ast::Bin(op, l, r) if op == "+" => {
+                        l.as_ref() == &args[1]
+                            && matches!(r.as_ref(), Ast::Num { v, .. } if *v == (lo_w - 1) as u64)
+                    }
+                    _ => false,
+                };
+                if !hi_ok {
+                    return self.fail("unexpected range hi in replication lambda");
+                }
+                lo_w
+            }
+            _ => return self.fail("unsupported loop body in replication lambda"),
+        };
+
+        // `return _r; }()`
+        if !self.eat_id("return") {
+            return self.fail("expected `return` in replication lambda");
+        }
+        let ret_id = self.ident()?;
+        if ret_id != r_name {
+            return self.fail("mismatched return variable in replication lambda");
+        }
+        self.expect_p(";")?;
+        self.expect_p("}")?;
+        self.expect_p("(")?;
+        self.expect_p(")")?;
+
+        Ok(Ast::RepeatIife {
+            elem: Box::new(elem),
+            ret_ty,
+            count,
+            elem_w,
+        })
     }
 
     /// The inside of `( ... )` after the opening parenthesis, through the closing one.

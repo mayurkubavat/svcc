@@ -78,7 +78,7 @@ fn axi4_enum_dist_randc_clocking_fork_env_full_roundtrip() {
         .expect("axi4 clang++ -Werror");
     assert!(cpp_out.contains("enum class axi_burst_e : uint8_t"));
     assert!(cpp_out.contains("struct svcc_clocking_cb : public sc_core::sc_module"));
-    assert!(cpp_out.contains(".add_weighted_range("));
+    assert!(cpp_out.contains("crave::dist_per_range<"));
     assert!(cpp_out.contains("sc_core::sc_spawn"));
     assert!(cpp_out.contains("this->drv->item_ap.connect(scb->analysis_export)"));
 
@@ -212,8 +212,8 @@ endmodule
         .expect("clang++ clean on P2/P3/P5");
 
     // P2: [0:2] :/ 10, 3 := 2 -> L=3 -> (30, 6) -> admissible GCD(10,6)=2 -> (15, 3), 15 % 3 == 0
-    assert!(sc_code.contains(".add_weighted_range(0U, 2U, 15U)"));
-    assert!(sc_code.contains(".add(3U, 3U)"));
+    assert!(sc_code.contains("crave::dist_per_range<sc_dt::sc_uint<4>>(0U, 2U, 15U)"));
+    assert!(sc_code.contains("crave::dist_per_value<sc_dt::sc_uint<4>>(3U, 3U)"));
     // P3: cover property uses per-age multiplicity array
     assert!(sc_code.contains("std::array<uint32_t, 4U> pending_age_{};"));
     // P5: randc uses O(1) cycle-walking Feistel helper
@@ -282,9 +282,9 @@ endclass
         .expect("clang++ clean on sliced dist");
 
     // Case 1: [0:2]:/10, 3:=2 under x >= 1 -> [1:2] :/ 10, 3 := 3 (exact conditional probs 5/13, 5/13, 3/13)
-    assert!(sc_code.contains(".add_weighted_range(1U, 2U, 10U).add(3U, 3U)"));
+    assert!(sc_code.contains("crave::dist_per_range<sc_dt::sc_uint<4>>(1U, 2U, 10U), crave::dist_per_value<sc_dt::sc_uint<4>>(3U, 3U)"));
     // Case 2: [0:15]:/5, 16:=5 under y >= 8 -> [8:15] :/ 8, 16 := 16 (exact conditional probs 1/24 .. 16/24)
-    assert!(sc_code.contains(".add_weighted_range(8U, 15U, 8U).add(0x10U, 16U)"));
+    assert!(sc_code.contains("crave::dist_per_range<sc_dt::sc_uint<5>>(8U, 15U, 8U), crave::dist_per_value<sc_dt::sc_uint<5>>(0x10U, 16U)"));
 
     // Verify Z3 QF_BV proves EquivalentUnsat against the unclipped raw SV spec!
     let mut m_sv_spec = m_orig_raw;

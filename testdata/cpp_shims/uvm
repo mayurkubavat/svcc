@@ -117,6 +117,7 @@ class uvm_subscriber : public uvm_component {
 public:
   uvm_analysis_export<T> analysis_export{"analysis_export"};
   explicit uvm_subscriber(uvm_component_name n) : uvm_component(n) {}
+  virtual void write(const T& t) = 0;
 };
 
 class uvm_test : public uvm_component {
@@ -124,14 +125,21 @@ public:
   explicit uvm_test(uvm_component_name n) : uvm_component(n) {}
 };
 
-struct uvm_reg_field {};
 class uvm_reg_block;
+class uvm_randomized_reg;
+
+struct uvm_reg_field {
+  explicit uvm_reg_field(const std::string& = "uvm_reg_field") {}
+  void configure(uvm_randomized_reg*, uint32_t, uint32_t, const std::string&, bool, uint64_t, bool, bool, bool) {}
+};
 
 class uvm_randomized_reg : public uvm_object {
 public:
   uvm_randomized_reg(const std::string& name, uint32_t, uvm_coverage_model_e) : uvm_object(name) {}
   void set_sv_signedness(bool) {}
   void configure(uvm_reg_block*) {}
+  template <typename Var>
+  void bind_field(uvm_reg_field*, Var&) {}
   template <typename Var>
   void bind_field(Var&, uvm_reg_field*, const char*, uint32_t, uint32_t) {}
 };

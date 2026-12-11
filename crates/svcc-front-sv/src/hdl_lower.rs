@@ -257,6 +257,12 @@ struct Ctx {
     /// Visible local bindings; later entries shadow earlier ones.
     locals: Vec<(String, LocalBinding)>,
     local_names: HashMap<u32, (String, Ty)>,
+    /// Explicit `static` procedural locals promoted to module-level signals (`LocalId.0 -> (sig_name, ty)`).
+    static_local_sigs: HashMap<u32, (String, Ty)>,
+    /// Read-only `foreach` index variables (`LocalId.0`) that cannot be assigned inside the loop body.
+    readonly_locals: HashSet<u32>,
+    /// True while lowering the `for (...)` loop initializer (where `int i = 0` is implicitly automatic).
+    in_for_init: bool,
     decls: Vec<LocalVar>,
     used: HashSet<String>,
     /// Return type when lowering a function body.
@@ -272,6 +278,9 @@ impl Ctx {
             gen_consts: gen_consts.to_vec(),
             locals: Vec::new(),
             local_names: HashMap::new(),
+            static_local_sigs: HashMap::new(),
+            readonly_locals: HashSet::new(),
+            in_for_init: false,
             decls: Vec::new(),
             used: HashSet::new(),
             func_ret: None,
@@ -2336,6 +2345,82 @@ impl<'a> Lowerer<'a> {
                     SyntaxKind::Name | SyntaxKind::Dim | SyntaxKind::Attribute
                 )
             });
+            let is_explicit_static = own.contains(&"static");
+            let is_explicit_auto = own.contains(&"automatic");
+            // IEEE 1800-2023 §6.21: a procedural local variable with an inline initializer in a
+            // static procedural block (outside `for` loop headers and functions) must specify an
+            // explicit `static` or `automatic` lifetime qualifier.
+            if init.is_some()
+                && !is_explicit_static
+                && !is_explicit_auto
+                && !ctx.in_for_init
+                && ctx.func_ret.is_none()
+            {
+                self.err(
+                    loc,
+                    format!(
+                        "implicitly static procedural variable '{name}' with an inline initializer requires explicit 'static' or 'automatic' lifetime (IEEE 1800-2023 §6.21)"
+                    ),
+                );
+                continue;
+            }
+            if is_explicit_static && ctx.func_ret.is_none() {
+                // Promote explicit `static` procedural local to module-level state so its value
+                // persists across procedural activations in emitted SystemC (`SV-6.21-IMPLICIT-STATIC-INIT`).
+                let init_words = match init {
+                    Some(n) => {
+                        let mut a2 = ExprArena::new();
+                        let b = self.with_binder(ctx, &mut a2, |b| b.bind_assigned(tree, n, &rty));
+                        match b.and_then(|e| a2.get(e).cval.clone()) {
+                            Some(cv) => Some(const_words(&cv, ty.w)),
+                            None => {
+                                self.err(
+                                    loc,
+                                    format!("static procedural variable '{name}' initializer must be constant"),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let id = LocalId(self.next_local);
+                self.next_local += 1;
+                let mut sname = format!("static_{}", sanitize(&name));
+                let mut n = 1;
+                while !self.m.used.insert(sname.clone()) {
+                    sname = format!("static_{}_{}", sanitize(&name), n);
+                    n += 1;
+                }
+                let scalar = matches!(rty, RtlType::Integral { width: 1, .. });
+                self.m.sigs.insert(
+                    sname.clone(),
+                    SigInfo {
+                        ty,
+                        scalar,
+                        dims: Vec::new(),
+                        is_input: false,
+                    },
+                );
+                self.m.signals.push(hdl::Signal {
+                    name: sname.clone(),
+                    ty,
+                    scalar,
+                    dims: Vec::new(),
+                    init: init_words,
+                });
+                ctx.locals.push((
+                    name.to_string(),
+                    LocalBinding {
+                        id,
+                        ty: rty,
+                        packed_bounds: None,
+                        cval: None,
+                    },
+                ));
+                ctx.static_local_sigs.insert(id.0, (sname, ty));
+                continue;
+            }
             // The initializer is bound before the new name becomes visible.
             let init_e = match init {
                 Some(n) => {
@@ -2578,6 +2663,8 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 let mut init_s = Vec::new();
+                let prev_for = ctx.in_for_init;
+                ctx.in_for_init = true;
                 for i in inits {
                     if matches!(t.kind(i), SyntaxKind::DataDecl | SyntaxKind::ParamDecl) {
                         self.local_decl(tree, i, ctx, &mut init_s);
@@ -2585,6 +2672,7 @@ impl<'a> Lowerer<'a> {
                         self.expr_stmt(tree, i, ctx, &mut init_s);
                     }
                 }
+                ctx.in_for_init = prev_for;
                 let cond_e = match cond {
                     Some(c) => self.cond(tree, c, ctx),
                     None => Some(Expr::konst(Ty::BIT, 1)),
@@ -2628,14 +2716,246 @@ impl<'a> Lowerer<'a> {
                     body: body_s,
                 });
             }
+            "foreach" => {
+                self.foreach_stmt(tree, node, ctx, out, loc);
+            }
             _ => self.err(
                 loc,
                 format!(
-                    "loop kind '{kw}' is not supported (use a 'for' loop with constant bounds)"
+                    "loop kind '{kw}' is not supported (use a 'for' or 'foreach' loop with constant bounds)"
                 ),
             ),
         }
         ctx.locals.truncate(saved);
+    }
+
+    /// IEEE 1800-2023 §12.7.3: lower `foreach (arr[v0, v1, ...]) body` to nested `Stmt::For`
+    /// loops over the array's unpacked and packed dimensions, rejecting duplicate loop variables,
+    /// excess loop variables, and writes to loop variables inside the body.
+    fn foreach_stmt(
+        &mut self,
+        tree: usize,
+        node: NodeId,
+        ctx: &mut Ctx,
+        out: &mut Vec<Stmt>,
+        loc: Loc,
+    ) {
+        let t = &self.trees[tree];
+        let Some((arr_name, vars)) = parse_foreach_header(t, node) else {
+            self.err(loc, "malformed 'foreach' header");
+            return;
+        };
+        let Some(body_n) = t.children(node).find(|&c| {
+            !matches!(
+                t.kind(c),
+                SyntaxKind::Attribute | SyntaxKind::StmtLabel | SyntaxKind::Name
+            )
+        }) else {
+            return;
+        };
+
+        // Check duplicate loop variable names (§12.7.3).
+        let mut seen_vars = HashSet::new();
+        for v in vars.iter().flatten() {
+            if !seen_vars.insert(v.clone()) {
+                self.err(loc, format!("duplicate foreach loop variable '{v}'"));
+                return;
+            }
+        }
+
+        // Resolve the target array's type & packed bounds (supports direct symbols, locals,
+        // and hierarchical/struct/indexed prefixes like `arr[0].sub`).
+        let lookup_direct = |name: &str| -> Option<(RtlType, Option<(i128, i128)>)> {
+            if let Some((_, lb)) = ctx.locals.iter().rev().find(|(n, _)| n == name) {
+                return Some((lb.ty.clone(), lb.packed_bounds));
+            }
+            if let Some(sid) = self
+                .design
+                .instance(ctx.inst)
+                .resolve_lexical(&ctx.prefix, name)
+            {
+                let sym = self.design.symbol(sid);
+                return Some((sym.ty.clone(), sym.packed_bounds));
+            }
+            if let Some(sid) = self
+                .design
+                .resolve_hierarchical(ctx.inst, &ctx.prefix, name)
+            {
+                let sym = self.design.symbol(sid);
+                return Some((sym.ty.clone(), sym.packed_bounds));
+            }
+            None
+        };
+        let resolved = lookup_direct(&arr_name).or_else(|| {
+            let bytes = arr_name.as_bytes();
+            let mut pos = 0usize;
+            while pos < bytes.len() && bytes[pos] != b'.' && bytes[pos] != b'[' {
+                pos += 1;
+            }
+            let (mut cur_ty, mut cur_pb) = lookup_direct(&arr_name[..pos])?;
+            while pos < bytes.len() {
+                if bytes[pos] == b'.' {
+                    pos += 1;
+                    let start = pos;
+                    while pos < bytes.len() && bytes[pos] != b'.' && bytes[pos] != b'[' {
+                        pos += 1;
+                    }
+                    let field = &arr_name[start..pos];
+                    cur_pb = None;
+                    cur_ty = match cur_ty {
+                        RtlType::UnpackedStruct { fields, .. } => {
+                            fields.into_iter().find(|(n, _)| n == field)?.1
+                        }
+                        RtlType::PackedStruct { fields, .. }
+                        | RtlType::PackedUnion { fields, .. } => {
+                            let pf = fields.into_iter().find(|f| f.name == field)?;
+                            cur_pb = pf.bounds;
+                            pf.ty
+                        }
+                        _ => return None,
+                    };
+                } else if bytes[pos] == b'[' {
+                    let mut depth = 0usize;
+                    while pos < bytes.len() {
+                        match bytes[pos] {
+                            b'[' => depth += 1,
+                            b']' => {
+                                depth -= 1;
+                                pos += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        pos += 1;
+                    }
+                    cur_ty = match cur_ty {
+                        RtlType::UnpackedArray { elem, dims } if dims.len() > 1 => {
+                            RtlType::UnpackedArray {
+                                elem,
+                                dims: dims[1..].to_vec(),
+                            }
+                        }
+                        RtlType::UnpackedArray { elem, .. } => *elem,
+                        RtlType::PackedArray { elem, .. } => {
+                            cur_pb = None;
+                            *elem
+                        }
+                        RtlType::Integral { four_state, .. } => {
+                            cur_pb = None;
+                            RtlType::Integral {
+                                width: 1,
+                                signed: false,
+                                four_state,
+                            }
+                        }
+                        _ => return None,
+                    };
+                } else {
+                    return None;
+                }
+            }
+            Some((cur_ty, cur_pb))
+        });
+
+        let Some((ty, packed_1d)) = resolved else {
+            self.err(
+                loc,
+                format!("undeclared array '{arr_name}' in foreach loop"),
+            );
+            return;
+        };
+
+        let mut all_dims = Vec::new();
+        collect_foreach_dims(&ty, packed_1d, &mut all_dims);
+        if all_dims.len() < vars.len() {
+            self.err(
+                loc,
+                format!(
+                    "foreach specifies {} loop variables, but '{arr_name}' has {} dimension(s)",
+                    vars.len(),
+                    all_dims.len()
+                ),
+            );
+            return;
+        }
+
+        // Allocate read-only 32-bit signed loop locals for each non-omitted dimension.
+        let int_rty = RtlType::Integral {
+            width: 32,
+            signed: true,
+            four_state: false,
+        };
+        let mut loop_specs: Vec<(String, i128, i128)> = Vec::new();
+        let mut added_ro: Vec<u32> = Vec::new();
+        for (opt_v, &(left, right)) in vars.iter().zip(all_dims.iter()) {
+            if let Some(vname) = opt_v {
+                let cname = self.new_local(ctx, vname, int_rty.clone(), Ty::INT);
+                if let Some((_, lb)) = ctx.locals.last() {
+                    ctx.readonly_locals.insert(lb.id.0);
+                    added_ro.push(lb.id.0);
+                }
+                loop_specs.push((cname, left, right));
+            }
+        }
+
+        let mut inner_body = Vec::new();
+        self.stmt(tree, body_n, ctx, &mut inner_body);
+        for id in added_ro {
+            ctx.readonly_locals.remove(&id);
+        }
+
+        // Wrap body in nested `Stmt::For` loops from innermost to outermost.
+        let mut cur_stmts = inner_body;
+        for (cname, left, right) in loop_specs.into_iter().rev() {
+            let var_e = Expr::Local {
+                name: cname.clone(),
+                ty: Ty::INT,
+            };
+            let lv = Lval {
+                base: LvBase::Local {
+                    name: cname,
+                    ty: Ty::INT,
+                },
+                sel: None,
+            };
+            let init_v = Expr::konst(Ty::INT, left as i32 as u32 as u64);
+            let end_v = Expr::konst(Ty::INT, right as i32 as u32 as u64);
+            let one = Expr::konst(Ty::INT, 1);
+            let (cmp_op, step_op) = if left <= right {
+                (BinOp::Le, BinOp::Add)
+            } else {
+                (BinOp::Ge, BinOp::Sub)
+            };
+            let loop_s = Stmt::For {
+                init: vec![Stmt::Assign {
+                    lhs: lv.clone(),
+                    rhs: init_v,
+                    nonblocking: false,
+                }],
+                cond: Expr::Binary {
+                    op: cmp_op,
+                    lhs: Box::new(var_e.clone()),
+                    rhs: Box::new(end_v),
+                    ty: Ty::BIT,
+                },
+                step: vec![Stmt::Assign {
+                    lhs: lv,
+                    rhs: Expr::Binary {
+                        op: step_op,
+                        lhs: Box::new(var_e),
+                        rhs: Box::new(one),
+                        ty: Ty::INT,
+                    },
+                    nonblocking: false,
+                }],
+                body: cur_stmts,
+            };
+            cur_stmts = vec![loop_s];
+        }
+        out.extend(cur_stmts);
     }
 
     fn expr_stmt(&mut self, tree: usize, e: NodeId, ctx: &mut Ctx, out: &mut Vec<Stmt>) {
@@ -2695,6 +3015,76 @@ impl<'a> Lowerer<'a> {
             return;
         }
         let mut arena = ExprArena::new();
+        // IEEE 1800-2023 §11.4.14: LHS streaming unpack `{>>{a, b}} = rhs;` / `{<<8{a, b}} = rhs;`
+        let lhs_txt = self.trees[tree].bare_text(lhs_n);
+        let lhs_trim = lhs_txt.trim_start();
+        if (lhs_trim.starts_with("{>>") || lhs_trim.starts_with("{<<")) && (op == "=" || op == "<=")
+        {
+            let Some(rn) = rhs_n else { return };
+            let slhs = self.with_binder(ctx, &mut arena, |b| b.bind_streaming_lhs(tree, lhs_n));
+            let Some(slhs) = slhs else { return };
+            let total_ty = Ty::unsigned(slhs.total_width);
+            let rb = self.with_binder(ctx, &mut arena, |b| b.bind_self(tree, rn));
+            let Some(rhs_raw) = rb.and_then(|e| self.conv(&arena, e, ctx)) else {
+                return;
+            };
+            let rhs_w = rhs_raw.ty().w;
+            if rhs_w < slhs.total_width {
+                self.err(
+                    loc,
+                    format!(
+                        "cannot unpack {rhs_w}-bit value into wider {}-bit streaming target",
+                        slhs.total_width
+                    ),
+                );
+                return;
+            }
+            // §11.4.14.3: streaming unpack consumes the MSBs of the source bitstream.
+            let mut rhs = if rhs_w > slhs.total_width {
+                Expr::Slice {
+                    base: Box::new(rhs_raw),
+                    lo: rhs_w - slhs.total_width,
+                    lo_dyn: None,
+                    ty: total_ty,
+                }
+            } else {
+                coerce(rhs_raw, total_ty)
+            };
+            if let Some(block) = slhs.reverse_block {
+                if block < slhs.total_width {
+                    let b = block.max(1);
+                    let mut chunks = Vec::new();
+                    let mut hi_rem = slhs.total_width;
+                    while hi_rem > 0 {
+                        let cw = b.min(hi_rem);
+                        let lo = hi_rem - cw;
+                        chunks.push(Expr::Slice {
+                            base: Box::new(rhs.clone()),
+                            lo,
+                            lo_dyn: None,
+                            ty: Ty::unsigned(cw),
+                        });
+                        hi_rem = lo;
+                    }
+                    chunks.reverse();
+                    if chunks.len() > 1 {
+                        rhs = Expr::Concat {
+                            parts: chunks,
+                            ty: total_ty,
+                        };
+                    }
+                }
+            }
+            let mut lvs = Vec::new();
+            for p in &slhs.parts {
+                let Some(mut plvs) = self.lvals(&arena, *p, ctx) else {
+                    return;
+                };
+                lvs.append(&mut plvs);
+            }
+            self.assign_lvals(lvs, rhs, nb, out, Some(ctx));
+            return;
+        }
         let Some(lhs_b) = self.with_binder(ctx, &mut arena, |b| b.bind_self(tree, lhs_n)) else {
             return;
         };
@@ -3067,6 +3457,19 @@ impl<'a> Lowerer<'a> {
                 })
             }
             ExprKind::Local(lid) => {
+                if ctx.readonly_locals.contains(&lid.0) {
+                    self.err(
+                        loc,
+                        "cannot assign to a read-only 'foreach' loop index variable (IEEE 1800-2023 §12.7.3)",
+                    );
+                    return None;
+                }
+                if let Some((sname, ty)) = ctx.static_local_sigs.get(&lid.0).cloned() {
+                    return Some(Lval {
+                        base: LvBase::Sig { name: sname, ty },
+                        sel: None,
+                    });
+                }
                 let (name, ty) = ctx.local_names.get(&lid.0).cloned().or_else(|| {
                     self.err(loc, "assignment to an unknown local variable");
                     None
@@ -3339,19 +3742,30 @@ impl<'a> Lowerer<'a> {
                 let name = self.sym_name(*sid, ctx, loc)?;
                 Some(Expr::Sig { name, ty })
             }
-            ExprKind::Local(lid) => match ctx.local_names.get(&lid.0) {
-                Some((name, lty)) => Some(coerce(
-                    Expr::Local {
-                        name: name.clone(),
-                        ty: *lty,
-                    },
-                    ty,
-                )),
-                None => {
-                    self.err(loc, "reference to an unknown local variable");
-                    None
+            ExprKind::Local(lid) => {
+                if let Some((sname, sty)) = ctx.static_local_sigs.get(&lid.0) {
+                    return Some(coerce(
+                        Expr::Sig {
+                            name: sname.clone(),
+                            ty: *sty,
+                        },
+                        ty,
+                    ));
                 }
-            },
+                match ctx.local_names.get(&lid.0) {
+                    Some((name, lty)) => Some(coerce(
+                        Expr::Local {
+                            name: name.clone(),
+                            ty: *lty,
+                        },
+                        ty,
+                    )),
+                    None => {
+                        self.err(loc, "reference to an unknown local variable");
+                        None
+                    }
+                }
+            }
             ExprKind::Unary { op, arg } => {
                 let x = self.conv(a, *arg, ctx)?;
                 let un = |op, x: Expr, ty| Expr::Unary {
@@ -5218,6 +5632,101 @@ fn wrap_with_enable(p: &mut Process, en: Expr) {
         then_s: vec![Stmt::Block { locals, body }],
         else_s: Vec::new(),
     }];
+}
+
+fn parse_foreach_header(t: &Tree, stmt: NodeId) -> Option<(String, Vec<Option<String>>)> {
+    let mut inner: Vec<&str> = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut started = false;
+    for ch in &t.node(stmt).children {
+        let Child::Token(ti) = *ch else { continue };
+        let tok = &t.tokens[ti as usize];
+        if tok.kind.is_trivia() {
+            continue;
+        }
+        let txt = &*tok.text;
+        if !started {
+            if txt == "(" {
+                started = true;
+                paren_depth = 1;
+            }
+            continue;
+        }
+        match txt {
+            "(" => {
+                paren_depth += 1;
+                inner.push(txt);
+            }
+            ")" => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    break;
+                }
+                inner.push(txt);
+            }
+            _ => inner.push(txt),
+        }
+    }
+    let close = inner.iter().rposition(|&x| x == "]")?;
+    let mut bdepth = 0usize;
+    let mut open = None;
+    for i in (0..close).rev() {
+        match inner[i] {
+            "]" => bdepth += 1,
+            "[" if bdepth == 0 => {
+                open = Some(i);
+                break;
+            }
+            "[" => bdepth -= 1,
+            _ => {}
+        }
+    }
+    let open = open?;
+    if open == 0 {
+        return None;
+    }
+    let arr_path = inner[..open].concat();
+    let mut vars: Vec<Option<String>> = Vec::new();
+    let mut cur_var: Option<String> = None;
+    for &txt in &inner[open + 1..close] {
+        if txt == "," {
+            vars.push(cur_var.take());
+        } else {
+            let clean = txt.strip_prefix('\\').unwrap_or(txt).to_string();
+            cur_var = Some(clean);
+        }
+    }
+    if !vars.is_empty() || cur_var.is_some() {
+        vars.push(cur_var.take());
+    }
+    Some((arr_path, vars))
+}
+
+fn collect_foreach_dims(
+    ty: &RtlType,
+    packed_1d: Option<(i128, i128)>,
+    out: &mut Vec<(i128, i128)>,
+) {
+    match ty {
+        RtlType::UnpackedArray { elem, dims } => {
+            out.extend_from_slice(dims);
+            collect_foreach_dims(elem, packed_1d, out);
+        }
+        RtlType::PackedArray {
+            elem, left, right, ..
+        } => {
+            out.push((*left, *right));
+            collect_foreach_dims(elem, None, out);
+        }
+        RtlType::Integral { width, .. } => {
+            if let Some(bounds) = packed_1d {
+                out.push(bounds);
+            } else if *width > 1 {
+                out.push(((*width as i128) - 1, 0));
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

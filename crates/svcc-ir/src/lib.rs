@@ -117,6 +117,32 @@ pub struct EnumDecl {
     pub variants: Vec<(String, u64)>,
 }
 
+/// Unpacked/packed struct field declaration with optional IEEE 1800-2023 §7.2.2 member default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructFieldDecl {
+    pub name: String,
+    pub ty: IrType,
+    pub default_expr: Option<String>,
+}
+
+/// Struct declaration (`typedef struct { ... } name_t` <-> C++ `struct name_t`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructDecl {
+    pub name: String,
+    pub packed: bool,
+    pub fields: Vec<StructFieldDecl>,
+}
+
+/// DPI-C import/export declaration (`import "DPI-C"` / `export "DPI-C"` <-> `extern "C"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpiDecl {
+    pub is_export: bool,
+    pub c_name: String,
+    pub sv_name: String,
+    pub return_type: String,
+    pub params: Vec<(String, String)>,
+}
+
 /// Fundamental verification data category.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScalarKind {
@@ -134,6 +160,14 @@ pub enum ScalarKind {
     Real,
     /// Handle or pointer to another UVM/OOP class.
     ClassRef(String),
+    /// User-defined struct by value (`struct S`).
+    StructRef(String),
+    /// Dynamic array (`T arr[]` <-> `std::vector<T>`).
+    DynamicArray(Box<IrType>),
+    /// Queue (`T q[$]` <-> `std::deque<T>`).
+    Queue(Box<IrType>),
+    /// Associative array (`V aa[K]` <-> `std::map<K, V>`).
+    AssocArray { key: Box<IrType>, val: Box<IrType> },
 }
 
 /// Lifetime & memory ownership lowered by `OwnershipPass`.
@@ -203,6 +237,8 @@ impl IrType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UvmRole {
     PlainClass,
+    InterfaceClass,
+    Callback,
     Object,
     SequenceItem,
     Sequence,
@@ -305,7 +341,10 @@ pub struct SubComponentDecl {
 pub enum TlmPortKind {
     AnalysisPort,
     AnalysisExport,
+    AnalysisFifo,
     SeqItemPullPort,
+    Tlm2InitiatorSocket,
+    Tlm2TargetSocket,
 }
 
 /// TLM port/export member on a UVM component.
@@ -358,6 +397,12 @@ pub struct MethodDecl {
     pub phase: PhaseKind,
     pub is_task: bool,
     pub is_virtual: bool,
+    #[serde(default)]
+    pub is_pure_virtual: bool,
+    #[serde(default)]
+    pub return_type: Option<String>,
+    #[serde(default)]
+    pub params: Vec<(String, String)>,
     pub body_ops: Vec<SchedOp>,
 }
 
@@ -370,6 +415,15 @@ pub struct ClassDecl {
     pub base_class: Option<String>,
     /// Sequence/Driver parameterized item type when applicable (`uvm_driver #(apb_item)`).
     pub item_type: Option<String>,
+    /// IEEE 1800-2023 §8.25 parameterized class type parameters (`#(type T = default_t)`).
+    #[serde(default)]
+    pub type_params: Vec<(String, Option<String>)>,
+    /// IEEE 1800-2023 §8.26 interface classes implemented (`implements I1, I2`).
+    #[serde(default)]
+    pub implements: Vec<String>,
+    /// Registered UVM callback types (`uvm_register_cb(Host, Cb)`).
+    #[serde(default)]
+    pub registered_callbacks: Vec<String>,
     pub ownership: OwnershipMode,
     pub sv_signedness: bool,
     pub needs_value_copy_ctor: bool,
@@ -639,6 +693,76 @@ pub enum SchedOp {
         count: u32,
         body: Vec<SchedOp>,
     },
+    RaiseObjection {
+        phase: String,
+        desc: String,
+    },
+    DropObjection {
+        phase: String,
+        desc: String,
+    },
+    SetDrainTimeNs {
+        phase: String,
+        ns: u64,
+    },
+    ConfigDbSet {
+        value_type: String,
+        inst_path: String,
+        field: String,
+        value_expr: String,
+    },
+    ConfigDbGet {
+        value_type: String,
+        inst_path: String,
+        field: String,
+        target_var: String,
+    },
+    FactoryTypeOverride {
+        orig_type: String,
+        override_type: String,
+    },
+    FactoryInstOverride {
+        orig_type: String,
+        override_type: String,
+        inst_path: String,
+    },
+    StartSequence {
+        seq_var: String,
+        seqr_expr: String,
+    },
+    GetNextItem {
+        item_var: String,
+    },
+    ItemDone,
+    CreateObject {
+        target_var: String,
+        class_name: String,
+        inst_name: String,
+    },
+    DoCallbacks {
+        host_type: String,
+        cb_type: String,
+        method_call: String,
+    },
+    Tlm2BTransport {
+        socket: String,
+        payload: String,
+        delay_ns: u64,
+    },
+    Tlm2NbTransportFw {
+        socket: String,
+        payload: String,
+        phase: String,
+        delay_ns: u64,
+    },
+    Tlm2InvalidateDmi {
+        socket: String,
+        start_addr: u64,
+        end_addr: u64,
+    },
+    Return {
+        expr: Option<String>,
+    },
     Call {
         stmt: String,
     },
@@ -674,6 +798,10 @@ pub struct IrModule {
     pub name: String,
     pub crv_arena: CrvArena,
     pub enums: Vec<EnumDecl>,
+    #[serde(default)]
+    pub structs: Vec<StructDecl>,
+    #[serde(default)]
+    pub dpi_decls: Vec<DpiDecl>,
     pub clockings: Vec<ClockingDecl>,
     pub classes: Vec<ClassDecl>,
     pub standalone_covergroups: Vec<CovergroupDecl>,

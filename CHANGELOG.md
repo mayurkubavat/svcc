@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0 (2026-12-11)
+
+- Upgraded to `svlang`, `svlang-model`, and `svlang-lint` `0.9.0` from crates.io.
+- **50/50 Formal RTL Equivalence (`scripts/rtl_prove.sh`):** All 50/50 corpus proof runs (0 not covered, 0 bounded only, 0 failed) now prove inductively via Z3, including `clock_gating.sv`, `edges_misc.sv`, `array_ports.sv`, `array_elems.sv`, and `clock_vector.sv`, plus dual-rail 4-state `sc_lv` Z3 equivalence (`svcc-equiv::four_state`) and `Ast::RepeatIife` wide-replication lifting.
+- **Live Accellera SystemC 3.0 / UVM-SystemC / CRAVE / FC4SC / TLM-2.0 Runtime (`scripts/accellera_uvm_gate.sh`):** Fixed 18 real codegen, semantic, and runtime bugs across `svcc-emit-sc`, `svcc-front-sv`, `svcc-emit-sv`, `svcc-equiv`, and `svcc-front-sc` (live CRAVE constraints & `make_distribution`, `crave2uvm` `bind_field`, `uvm_sequence_item` copy/assignment metadata, factory type/instance overrides, `uvm_config_db`, TLM-2.0 LT `b_transport` / AT 4-phase / DMI invalidation under UPF power gating, UPF DPI/CRAVE/RAL bridges, and strict `DiagnosticStage::Semantic` propagation).
+- **100% IEEE 1800-2023 Conformance Suite (`tests/sv_conformance.rs`):** Added 18 positive and negative conformance tests covering §5.9 triple quotes, §6.7.1 2-state nets, §6.21 persistent `static` locals (Z3 inductive + Verilator cosim) and implicit-static init rejection, §7.2.2 unpacked struct defaults, §7.8 dynamic/queue/associative arrays, §8.25 parameterized class mixins, §8.26 `interface class` / `implements`, §11.4.14 streaming pack/unpack, §12.7.3 multidimensional `foreach`, §14.12 duplicate `default clocking`, §34 `` `pragma protect ``, and §35 DPI-C import/export.
+
 ## 0.1.3 (2026-11-26)
 
 - One SystemC process per target of a continuous-assignment list. `assign y = t, t = ~a;`

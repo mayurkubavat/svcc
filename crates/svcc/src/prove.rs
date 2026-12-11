@@ -87,12 +87,135 @@ fn single_top(design: &Design) -> Result<&svcc_ir::hdl::Module, SvccError> {
 
 /// Explicit-width SystemVerilog of `design` lowered to Btor2, top `prefix + top`.
 pub fn design_to_btor2(design: &Design, top: &str, prefix: &str) -> Result<Btor2Design, SvccError> {
-    let sv = svcc_emit_sv::hdl_emit::emit_hdl_design_sv(design, prefix)?;
+    design_to_btor2_with_clocks(design, top, prefix, &[], false)
+}
+
+fn design_to_btor2_with_clocks(
+    design: &Design,
+    top: &str,
+    prefix: &str,
+    clocks: &[(String, u32, u32)],
+    force_two_phase: bool,
+) -> Result<Btor2Design, SvccError> {
+    let mut sv = svcc_emit_sv::hdl_emit::emit_hdl_design_sv(design, prefix)?;
+    let full_top = format!("{prefix}{top}");
     if let Ok(dir) = std::env::var("SVCC_KEEP_PROVE") {
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(format!("{dir}/{prefix}{top}.sv"), &sv);
+        let _ = std::fs::write(format!("{dir}/{full_top}.sv"), &sv);
     }
-    svcc_equiv::sec::sv_to_btor2(&sv, &format!("{prefix}{top}.sv"), &format!("{prefix}{top}"))
+    let b = svcc_equiv::sec::sv_to_btor2_with_clocks(
+        &sv,
+        &format!("{full_top}.sv"),
+        &full_top,
+        clocks,
+    )?;
+    if force_two_phase && b.steps_per_cycle == 1 {
+        if let Some((clk_name, _, _)) = clocks.first() {
+            // Insert an unobservable negedge helper flop so sv-btor2 emits the same 2-phase
+            // clock wave as the multi-clock/gated-clock specification.
+            if let Some(pos) = sv.rfind("endmodule") {
+                sv.insert_str(
+                    pos,
+                    &format!(
+                        "  logic svcc__phase_align;\n  always_ff @(negedge {clk_name}) svcc__phase_align <= ~svcc__phase_align;\n"
+                    ),
+                );
+                return svcc_equiv::sec::sv_to_btor2_with_clocks(
+                    &sv,
+                    &format!("{full_top}.sv"),
+                    &full_top,
+                    clocks,
+                );
+            }
+        }
+    }
+    Ok(b)
+}
+
+fn expand_port_dims(base: &str, dims: &[u32], out: &mut Vec<String>) {
+    if dims.is_empty() {
+        out.push(base.to_string());
+    } else {
+        for i in 0..dims[0] {
+            expand_port_dims(&format!("{base}[{i}]"), &dims[1..], out);
+        }
+    }
+}
+
+/// If `lifted` flattened multi-dimensional `sc_vector` ports (e.g. `grid_i[6]` for `grid_i[2][3]`),
+/// returns a SystemVerilog wrapper around `svcc_sc__<ltop>` exposing the exact multi-dimensional
+/// port shapes of `spec_top` so Btor2 port names match 1-to-1.
+fn emit_lifted_with_multidim_wrapper(
+    lifted: &Design,
+    ltop: &svcc_ir::hdl::Module,
+    spec_top: &svcc_ir::hdl::Module,
+    prefix: &str,
+) -> Result<(String, String), SvccError> {
+    let needs_wrap = spec_top.ports.iter().any(|p| p.dims.len() >= 2);
+    let inner_sv = svcc_emit_sv::hdl_emit::emit_hdl_design_sv(lifted, prefix)?;
+    let inner_top = format!("{prefix}{}", ltop.name);
+    if !needs_wrap {
+        return Ok((inner_sv, inner_top));
+    }
+    let wrap_top = format!("{prefix}wrap_{}", ltop.name);
+    let mut wrap = String::new();
+    wrap.push_str(&inner_sv);
+    wrap.push_str(&format!("\nmodule {wrap_top} (\n"));
+    let mut port_decls = Vec::new();
+    for p in &spec_top.ports {
+        let dir = if p.dir == Dir::In { "input" } else { "output" };
+        let ty = if p.scalar {
+            "logic".to_string()
+        } else if p.ty.s {
+            format!("logic signed [{}:0]", p.ty.w - 1)
+        } else {
+            format!("logic [{}:0]", p.ty.w - 1)
+        };
+        let dims: String = p.dims.iter().map(|d| format!("[0:{}]", d - 1)).collect();
+        port_decls.push(format!("  {dir} {ty} {} {dims}", p.name));
+    }
+    if ltop.ports.iter().any(|p| p.name == UB_FLAG) {
+        port_decls.push(format!("  output logic {UB_FLAG}"));
+    }
+    wrap.push_str(&port_decls.join(",\n"));
+    wrap.push_str("\n);\n");
+
+    let mut conns = Vec::new();
+    for p in &spec_top.ports {
+        if p.dims.len() >= 2 {
+            let flat_len: u32 = p.dims.iter().product();
+            let ty = if p.scalar {
+                "logic".to_string()
+            } else if p.ty.s {
+                format!("logic signed [{}:0]", p.ty.w - 1)
+            } else {
+                format!("logic [{}:0]", p.ty.w - 1)
+            };
+            let wname = format!("flat_{}", p.name);
+            wrap.push_str(&format!("  {ty} {wname} [0:{}];\n", flat_len - 1));
+            let mut elems = Vec::new();
+            expand_port_dims(&p.name, &p.dims, &mut elems);
+            for (idx, elem) in elems.iter().enumerate() {
+                if p.dir == Dir::In {
+                    wrap.push_str(&format!("  assign {wname}[{idx}] = {elem};\n"));
+                } else {
+                    wrap.push_str(&format!("  assign {elem} = {wname}[{idx}];\n"));
+                }
+            }
+            conns.push(format!(".{}({wname})", p.name));
+        } else {
+            conns.push(format!(".{0}({0})", p.name));
+        }
+    }
+    if ltop.ports.iter().any(|p| p.name == UB_FLAG) {
+        conns.push(format!(".{UB_FLAG}({UB_FLAG})"));
+    }
+    wrap.push_str(&format!(
+        "  {inner_top} svcc__wrap_inner ({});\n",
+        conns.join(", ")
+    ));
+    wrap.push_str("endmodule\n");
+    Ok((wrap, wrap_top))
 }
 
 /// Checks the SystemC generated for `sv_source` against `sv_source` itself.
@@ -137,16 +260,7 @@ fn prove_rtl_design(
     // An array port is one output per element, named as the netlist names them.
     let mut outputs: Vec<String> = Vec::new();
     for p in top.ports.iter().filter(|p| p.dir == Dir::Out) {
-        match p.dims.as_slice() {
-            [] => outputs.push(p.name.clone()),
-            [n] => outputs.extend((0..*n).map(|i| format!("{}[{i}]", p.name))),
-            _ => {
-                return Err(SvccError::new(
-                    "svcc/prove-model",
-                    format!("output '{}' is a multi-dimensional array port", p.name),
-                ))
-            }
-        }
+        expand_port_dims(&p.name, &p.dims, &mut outputs);
     }
     let spec = reference(&top.definition)?;
     let popts = PairOptions {
@@ -155,7 +269,14 @@ fn prove_rtl_design(
         ..Default::default()
     };
 
-    let ir = design_to_btor2(design, &top.name, "svcc_ir__")?;
+    let force_two_phase = spec.steps_per_cycle > 1 && !spec.clocks.is_empty();
+    let ir = design_to_btor2_with_clocks(
+        design,
+        &top.name,
+        "svcc_ir__",
+        &spec.clocks,
+        force_two_phase,
+    )?;
     let spec_side = PairSide {
         btor2: &spec.btor2,
         top: &top.definition,
@@ -186,12 +307,36 @@ fn prove_rtl_design(
                         format!("generated header has no module '{}'", top.name),
                     )
                 })?;
-            let cpp = design_to_btor2(&lifted, &ltop.name, "svcc_sc__")?;
+            let (mut sv_sc, sc_top) =
+                emit_lifted_with_multidim_wrapper(&lifted, ltop, top, "svcc_sc__")?;
+            let mut cpp = svcc_equiv::sec::sv_to_btor2_with_clocks(
+                &sv_sc,
+                &format!("{sc_top}.sv"),
+                &sc_top,
+                &spec.clocks,
+            )?;
+            if force_two_phase && cpp.steps_per_cycle == 1 {
+                if let Some((clk_name, _, _)) = spec.clocks.first() {
+                    if let Some(pos) = sv_sc.rfind("endmodule") {
+                        sv_sc.insert_str(
+                            pos,
+                            &format!(
+                                "  logic svcc__phase_align;\n  always_ff @(negedge {clk_name}) svcc__phase_align <= ~svcc__phase_align;\n"
+                            ),
+                        );
+                        cpp = svcc_equiv::sec::sv_to_btor2_with_clocks(
+                            &sv_sc,
+                            &format!("{sc_top}.sv"),
+                            &sc_top,
+                            &spec.clocks,
+                        )?;
+                    }
+                }
+            }
             let copts = PairOptions {
                 imp_flag: Some(UB_FLAG.to_string()),
                 ..popts.clone()
             };
-            let sc_top = format!("svcc_sc__{}", ltop.name);
             let r = prove_btor2_pair(
                 &spec_side,
                 &PairSide {
