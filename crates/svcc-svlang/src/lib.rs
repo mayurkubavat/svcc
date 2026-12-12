@@ -4,11 +4,14 @@
 //! This is the only workspace crate whose manifest names an `svlang` crate. Every other crate
 //! reaches `svlang` through the items below, so an `svlang` API change is absorbed here.
 //!
+//! - [`edition`]: table-driven IEEE 1364 / IEEE 1800 edition descriptors and [`edition::EditionPolicy`].
 //! - [`source`]: simulator filelists (`-f`, `-F`, `-C`, `+incdir+`, `+define+`, `-timescale`, `-v`, `-y`, `+libext+`, `$VAR`).
 //! - [`syntax`]: the parse/semantic types the SV front end walks directly (re-exported).
 //! - `model` (feature `model`): the UVM/RAL design model the SV front end lifts (re-exported).
 //! - `verify_emitted_sv` (feature `lint`): parse + semantic + `svlang-lint` gate for emitted SV.
 //! - [`lower_sv_to_btor2_design`]: elaborate SV RTL into a word-level Btor2 transition system.
+
+pub mod edition;
 
 pub mod source {
     //! Simulator filelist parser (`-f`, `-F`, `-C`, `+incdir+`, `+define+`, `-timescale`, `-v`,
@@ -66,6 +69,24 @@ pub mod syntax {
         };
         let tree = svlang::syntax::parse_source(source, filename, opts);
         Compilation::from_trees(vec![tree])
+    }
+
+    /// Validates `source` against `policy` per IEEE 1800-2023 §22.14 before parsing.
+    pub fn validate_source_with_policy(
+        source: &str,
+        policy: crate::edition::EditionPolicy,
+    ) -> Result<(), String> {
+        policy.validate_source(source)
+    }
+
+    /// Validates `source` against `policy` and parses it with `record_unknown_macro_uses` enabled.
+    pub fn compile_source_with_policy(
+        filename: &str,
+        source: &str,
+        policy: crate::edition::EditionPolicy,
+    ) -> Result<Compilation, String> {
+        policy.validate_source(source)?;
+        Ok(compile_source_with_macro_uses(filename, source))
     }
 
     /// Maps a preprocessor [`Origin`] to 1-based `(file_path, line, column)` in `tree`.

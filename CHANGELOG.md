@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0 (2026-12-12)
+
+- Upgraded pinned `svlang` / `svlang-model` / `svlang-lint` dependencies to `0.10.0`.
+- Added table-driven IEEE 1364 / IEEE 1800-2005..2023 `EditionPolicy`, `LrmEdition`, `LrmFeature`, additive Cargo compile-time retirement features (`edition-1364`..`edition-2017`), `CompileOptions::edition_policy`, and the `sv_editions` conformance test suite.
+
 ## 0.2.0 (2026-12-11)
 
 - Upgraded to `svlang`, `svlang-model`, and `svlang-lint` `0.9.0` from crates.io.

@@ -16,6 +16,7 @@ use svcc_ir::hdl::{
     Process, Stmt, Ty, UnOp,
 };
 use svcc_ir::SvccError;
+use svcc_svlang::edition::EditionPolicy;
 use svcc_svlang::elab::{
     extract_subroutine_formals, resolve_loc_expansion, BinaryOp, CVal, Child, ElabItem,
     ElabItemKind, ElaboratedDesign, ExprArena, ExprBinder, ExprId, ExprKind, InsideItem,
@@ -39,6 +40,19 @@ pub fn lower_hdl_design(
     source: &str,
     tops: &[String],
 ) -> Result<hdl::Design, SvccError> {
+    lower_hdl_design_with_policy(filename, source, tops, EditionPolicy::all())
+}
+
+/// Like [`lower_hdl_design`], enforcing an explicit IEEE 1364 / IEEE 1800 [`EditionPolicy`].
+pub fn lower_hdl_design_with_policy(
+    filename: &str,
+    source: &str,
+    tops: &[String],
+    policy: EditionPolicy,
+) -> Result<hdl::Design, SvccError> {
+    policy
+        .validate_source(source)
+        .map_err(|msg| SvccError::new("svcc-front-sv/edition", format!("{filename}: {msg}")))?;
     let comp = if tops.is_empty() {
         Compilation::from_source(filename, source)
     } else {

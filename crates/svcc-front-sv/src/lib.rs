@@ -11,6 +11,7 @@
 
 pub mod crv_parser;
 pub mod hdl_lower;
+pub use svcc_svlang::edition;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -22,10 +23,11 @@ use svcc_ir::{
     StructDecl, StructFieldDecl, SubComponentDecl, SvaPropertyDecl, SvccError, TlmConnection,
     TlmPortDecl, TlmPortKind, UvmRole,
 };
+use svcc_svlang::edition::EditionPolicy;
 use svcc_svlang::model::extract_ral_blocks;
 use svcc_svlang::model::{Design as SvModelDesign, PhaseKind as SvPhaseKind, UvmKind};
 use svcc_svlang::syntax::{
-    compile_source_with_macro_uses, origin_location, NodeId, Origin, Severity, SyntaxKind, Tree,
+    compile_source_with_policy, origin_location, NodeId, Origin, Severity, SyntaxKind, Tree,
 };
 
 #[derive(Clone, Debug)]
@@ -33,6 +35,8 @@ pub struct SvFrontend {
     pub fail_on_syntax_error: bool,
     /// Recover written base/property types from lossless CST on standalone VIP snippets (`P6`).
     pub cst_fallback: bool,
+    /// IEEE 1364 / IEEE 1800 edition and feature policy enforced prior to parsing.
+    pub edition_policy: EditionPolicy,
 }
 
 impl Default for SvFrontend {
@@ -46,6 +50,7 @@ impl SvFrontend {
         Self {
             fail_on_syntax_error: true,
             cst_fallback: true,
+            edition_policy: EditionPolicy::all(),
         }
     }
 
@@ -53,7 +58,14 @@ impl SvFrontend {
         Self {
             fail_on_syntax_error: true,
             cst_fallback: false,
+            edition_policy: EditionPolicy::all(),
         }
+    }
+
+    /// Configures the IEEE 1364 / IEEE 1800 [`EditionPolicy`] enforced by this front-end.
+    pub fn with_edition_policy(mut self, policy: EditionPolicy) -> Self {
+        self.edition_policy = policy;
+        self
     }
 }
 
@@ -68,7 +80,8 @@ impl Frontend for SvFrontend {
         source: &str,
     ) -> Result<(IrModule, FrontendMetrics), SvccError> {
         let t_parse = Instant::now();
-        let comp = compile_source_with_macro_uses(filename, source);
+        let comp = compile_source_with_policy(filename, source, self.edition_policy)
+            .map_err(|msg| SvccError::new("svcc-front-sv/edition", format!("{filename}: {msg}")))?;
         let trees = comp.trees();
         if self.fail_on_syntax_error {
             let diags = comp.diagnostics();

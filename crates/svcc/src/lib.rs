@@ -7,6 +7,8 @@ pub use svcc_front_sc as front_sc;
 pub use svcc_front_sv as front_sv;
 pub use svcc_ir as ir;
 pub use svcc_passes as passes;
+pub use svcc_svlang::edition;
+pub use svcc_svlang::edition::{EditionDescriptor, EditionPolicy, LrmEdition, LrmFeature};
 
 pub mod cosim;
 pub mod prove;
@@ -29,12 +31,52 @@ pub fn default_registry() -> LanguageRegistry {
     reg
 }
 
+/// Options controlling SystemVerilog compilation, including IEEE 1364 / IEEE 1800 edition gating.
+#[derive(Clone, Debug)]
+pub struct CompileOptions {
+    pub edition_policy: EditionPolicy,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            edition_policy: EditionPolicy::all(),
+        }
+    }
+}
+
 /// Compiles IEEE 1800-2023 SystemVerilog (RTL modules + UVM classes/SVA) into C++17 SystemC.
 pub fn sv_to_sc(filename: &str, sv_source: &str) -> Result<String, SvccError> {
-    let (mut module, _) = SvFrontend::new().lower_str(filename, sv_source)?;
+    sv_to_sc_with_options(filename, sv_source, &CompileOptions::default())
+}
+
+/// Compiles SystemVerilog into C++17 SystemC enforcing [`CompileOptions`].
+pub fn sv_to_sc_with_options(
+    filename: &str,
+    sv_source: &str,
+    options: &CompileOptions,
+) -> Result<String, SvccError> {
+    let (mut module, _) = SvFrontend::new()
+        .with_edition_policy(options.edition_policy)
+        .lower_str(filename, sv_source)?;
     let emitter = ScEmitter::new();
     PassPipeline::for_target(emitter.capabilities()).run_all(&mut module)?;
-    emit_sc_with_typed_rtl(filename, sv_source, module, &emitter)
+    emit_sc_with_typed_rtl_policy(filename, sv_source, module, &emitter, options.edition_policy)
+}
+
+/// Compiles SystemVerilog into C++17 SystemC enforcing an explicit [`EditionPolicy`].
+pub fn compile_sv_with_edition_policy(
+    filename: &str,
+    sv_source: &str,
+    policy: EditionPolicy,
+) -> Result<String, SvccError> {
+    sv_to_sc_with_options(
+        filename,
+        sv_source,
+        &CompileOptions {
+            edition_policy: policy,
+        },
+    )
 }
 
 /// Emits C++ for a lowered SystemVerilog file, converting its design modules through the
@@ -50,6 +92,16 @@ pub fn emit_sc_with_typed_rtl(
     module: svcc_ir::IrModule,
     emitter: &ScEmitter,
 ) -> Result<String, SvccError> {
+    emit_sc_with_typed_rtl_policy(filename, sv_source, module, emitter, EditionPolicy::all())
+}
+
+fn emit_sc_with_typed_rtl_policy(
+    filename: &str,
+    sv_source: &str,
+    module: svcc_ir::IrModule,
+    emitter: &ScEmitter,
+    policy: EditionPolicy,
+) -> Result<String, SvccError> {
     if module.module_names.is_empty() {
         return emitter.emit(&module);
     }
@@ -58,9 +110,10 @@ pub fn emit_sc_with_typed_rtl(
         && module.properties.is_empty()
         && module.clockings.is_empty();
     if pure_rtl {
-        return sv_rtl_to_sc(filename, sv_source, &[]).map(|(code, _)| code);
+        return sv_rtl_to_sc_with_policy(filename, sv_source, &[], policy).map(|(code, _)| code);
     }
-    let design = svcc_front_sv::hdl_lower::lower_hdl_design(filename, sv_source, &[])?;
+    let design =
+        svcc_front_sv::hdl_lower::lower_hdl_design_with_policy(filename, sv_source, &[], policy)?;
     let mut out = emitter.emit(&module)?;
     svcc_emit_sc::hdl_emit::emit_hdl_modules(&mut out, &design)?;
     Ok(out)
@@ -75,7 +128,18 @@ pub fn sv_rtl_to_sc(
     sv_source: &str,
     tops: &[String],
 ) -> Result<(String, svcc_ir::hdl::Design), SvccError> {
-    let design = svcc_front_sv::hdl_lower::lower_hdl_design(filename, sv_source, tops)?;
+    sv_rtl_to_sc_with_policy(filename, sv_source, tops, EditionPolicy::all())
+}
+
+/// Like [`sv_rtl_to_sc`], enforcing an explicit IEEE 1364 / IEEE 1800 [`EditionPolicy`].
+pub fn sv_rtl_to_sc_with_policy(
+    filename: &str,
+    sv_source: &str,
+    tops: &[String],
+    policy: EditionPolicy,
+) -> Result<(String, svcc_ir::hdl::Design), SvccError> {
+    let design =
+        svcc_front_sv::hdl_lower::lower_hdl_design_with_policy(filename, sv_source, tops, policy)?;
     let code = svcc_emit_sc::hdl_emit::emit_hdl_design(&design)?;
     Ok((code, design))
 }

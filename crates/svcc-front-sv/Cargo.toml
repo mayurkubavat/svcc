@@ -11,6 +11,20 @@ categories.workspace = true
 readme = "README.md"
 description = "IEEE 1800-2023 SystemVerilog & IEEE 1800.2 UVM front-end lowering svlang CST/semantic models into svcc-ir"
 
+[features]
+default = [
+    "edition-1364",
+    "edition-2005",
+    "edition-2009",
+    "edition-2012",
+    "edition-2017",
+]
+edition-1364 = ["svcc-svlang/edition-1364"]
+edition-2005 = ["svcc-svlang/edition-2005"]
+edition-2009 = ["svcc-svlang/edition-2009"]
+edition-2012 = ["svcc-svlang/edition-2012"]
+edition-2017 = ["svcc-svlang/edition-2017"]
+
 [dependencies]
 svcc-svlang = { workspace = true, features = ["model"] }
 svcc-ir.workspace = true

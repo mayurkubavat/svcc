@@ -20,10 +20,25 @@ path = "src/lib.rs"
 name = "svcc"
 path = "src/main.rs"
 
+[features]
+default = [
+    "edition-1364",
+    "edition-2005",
+    "edition-2009",
+    "edition-2012",
+    "edition-2017",
+]
+edition-1364 = ["svcc-svlang/edition-1364", "svcc-front-sv/edition-1364"]
+edition-2005 = ["svcc-svlang/edition-2005", "svcc-front-sv/edition-2005"]
+edition-2009 = ["svcc-svlang/edition-2009", "svcc-front-sv/edition-2009"]
+edition-2012 = ["svcc-svlang/edition-2012", "svcc-front-sv/edition-2012"]
+edition-2017 = ["svcc-svlang/edition-2017", "svcc-front-sv/edition-2017"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 svcc-ir.workspace = true
+svcc-svlang.workspace = true
 svcc-front-sv.workspace = true
 svcc-front-sc.workspace = true
 svcc-passes.workspace = true

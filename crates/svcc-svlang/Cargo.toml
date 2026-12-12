@@ -12,6 +12,19 @@ readme = "README.md"
 description = "Single svlang adapter for svcc: the only crate that depends on svlang, svlang-model and svlang-lint"
 
 [features]
+default = [
+    "edition-1364",
+    "edition-2005",
+    "edition-2009",
+    "edition-2012",
+    "edition-2017",
+]
+# Additive IEEE 1364 / IEEE 1800 edition gates (IEEE 1800-2023 is always enabled).
+edition-1364 = []
+edition-2005 = []
+edition-2009 = []
+edition-2012 = []
+edition-2017 = []
 # `svlang-model` UVM/RAL design model (front end and emitted-SV lint gate)
 model = ["dep:svlang-model"]
 # `svlang-lint` formal-ready gate over emitted SV
