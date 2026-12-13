@@ -517,6 +517,8 @@ struct Env {
     next: HashMap<String, String>,
     /// Known value ranges of loop variables.
     ranges: HashMap<String, (i128, i128)>,
+    /// `Ty::INT` locals that receive partial bit/part-select writes and are emitted as `sc_int<32>`.
+    sc_locals: BTreeSet<String>,
     depth: u32,
 }
 
@@ -718,10 +720,19 @@ impl<'a> Em<'a> {
     }
 
     fn function(&mut self, out: &mut String, f: &Function) {
+        let mut env = Env::default();
+        collect_partial_int_locals(&f.body, &mut env.sc_locals);
         let args: Vec<String> = f
             .args
             .iter()
-            .map(|a| format!("{} {}", local_ty(a.ty), cname(&a.name)))
+            .map(|a| {
+                let ty = if a.ty == Ty::INT && env.sc_locals.contains(&a.name) {
+                    sc_ty(a.ty)
+                } else {
+                    local_ty(a.ty)
+                };
+                format!("{ty} {}", cname(&a.name))
+            })
             .collect();
         let _ = writeln!(
             out,
@@ -730,24 +741,41 @@ impl<'a> Em<'a> {
             cname(&f.name),
             args.join(", ")
         );
-        let mut env = Env::default();
         let mut body = String::new();
-        let _ = writeln!(body, "    {} _ret{};", local_ty(f.ret), zero_init(f.ret));
-        self.locals(&mut body, &f.locals, "    ");
+        let ret_sc = f.ret == Ty::INT && env.sc_locals.contains("_ret");
+        let _ = writeln!(
+            body,
+            "    {} _ret{};",
+            if ret_sc {
+                sc_ty(f.ret)
+            } else {
+                local_ty(f.ret)
+            },
+            if ret_sc { "" } else { zero_init(f.ret) }
+        );
+        self.locals(&mut body, &f.locals, &env, "    ");
         self.stmts(&mut body, &f.body, &mut env, "    ", Some(f.ret));
         out.push_str(&body);
-        out.push_str("    return _ret;\n  }\n");
+        if ret_sc {
+            out.push_str("    return int(_ret);\n  }\n");
+        } else {
+            out.push_str("    return _ret;\n  }\n");
+        }
     }
 
-    fn locals(&mut self, out: &mut String, locals: &[LocalVar], ind: &str) {
+    fn locals(&mut self, out: &mut String, locals: &[LocalVar], env: &Env, ind: &str) {
         for l in locals {
-            let _ = writeln!(
-                out,
-                "{ind}{} {}{};",
-                local_ty(l.ty),
-                cname(&l.name),
-                zero_init(l.ty)
-            );
+            if l.ty == Ty::INT && env.sc_locals.contains(&l.name) {
+                let _ = writeln!(out, "{ind}{} {};", sc_ty(l.ty), cname(&l.name));
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{ind}{} {}{};",
+                    local_ty(l.ty),
+                    cname(&l.name),
+                    zero_init(l.ty)
+                );
+            }
         }
     }
 
@@ -772,6 +800,7 @@ impl<'a> Em<'a> {
         let is_seq = matches!(p.kind, ProcKind::Seq { .. });
 
         let mut env = Env::default();
+        collect_partial_int_locals(&p.body, &mut env.sc_locals);
         let mut taken: BTreeSet<String> = self
             .m
             .ports
@@ -846,7 +875,7 @@ impl<'a> Em<'a> {
                 );
             }
         }
-        self.locals(&mut body, &p.locals, "    ");
+        self.locals(&mut body, &p.locals, &env, "    ");
         self.stmts(&mut body, &p.body, &mut env, "    ", None);
         for (name, sh) in &copies {
             let dims = self.sig_dims(name).to_vec();
@@ -1203,7 +1232,7 @@ impl<'a> Em<'a> {
             }
             Stmt::Block { locals, body } => {
                 let _ = writeln!(out, "{ind}{{");
-                self.locals(out, locals, &ind2);
+                self.locals(out, locals, env, &ind2);
                 self.stmts(out, body, env, &ind2, ret);
                 let _ = writeln!(out, "{ind}}}");
             }
@@ -1225,11 +1254,12 @@ impl<'a> Em<'a> {
             } = s
             {
                 let v = self.ex(rhs, env);
-                parts.push(format!(
-                    "{} = {}",
-                    cname(name),
-                    strip_parens(&self.to_local(v, *ty))
-                ));
+                let rhs_code = if *ty == Ty::INT && env.sc_locals.contains(name) {
+                    self.to_sc(v, *ty)
+                } else {
+                    self.to_local(v, *ty)
+                };
+                parts.push(format!("{} = {}", cname(name), strip_parens(&rhs_code)));
             }
         }
         parts.join(", ")
@@ -1408,7 +1438,10 @@ impl<'a> Em<'a> {
                 }
             }
         };
-        let is_native_local = matches!(&lhs.base, LvBase::Local { ty, .. } if *ty == Ty::INT);
+        let is_native_local = matches!(
+            &lhs.base,
+            LvBase::Local { name, ty } if *ty == Ty::INT && !env.sc_locals.contains(name)
+        );
 
         let stmt = match &lhs.sel {
             None => {
@@ -1433,7 +1466,7 @@ impl<'a> Em<'a> {
                     ));
                     return;
                 };
-                if scalar || is_native_local {
+                if scalar {
                     // A 1-bit variable has a single bit to select.
                     format!("{v} = {};", strip_parens(&self.to_bool(r)))
                 } else {
@@ -1767,7 +1800,7 @@ impl<'a> Em<'a> {
             Expr::Local { name, .. } => {
                 let rep = if ty == Ty::BIT {
                     Rep::Bool
-                } else if ty == Ty::INT {
+                } else if ty == Ty::INT && !env.sc_locals.contains(name) {
                     Rep::I32
                 } else {
                     Rep::Sc
@@ -2315,6 +2348,43 @@ fn collect_writes(stmts: &[Stmt], out: &mut BTreeMap<String, WriteInfo>) {
     }
 }
 
+fn collect_partial_int_locals(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Assign { lhs, .. } => {
+                if lhs.sel.is_some() {
+                    if let LvBase::Local { name, ty } = &lhs.base {
+                        if *ty == Ty::INT {
+                            out.insert(name.clone());
+                        }
+                    }
+                }
+            }
+            Stmt::If { then_s, else_s, .. } => {
+                collect_partial_int_locals(then_s, out);
+                collect_partial_int_locals(else_s, out);
+            }
+            Stmt::Case { arms, default, .. } => {
+                for a in arms {
+                    collect_partial_int_locals(&a.body, out);
+                }
+                if let Some(d) = default {
+                    collect_partial_int_locals(d, out);
+                }
+            }
+            Stmt::For {
+                init, step, body, ..
+            } => {
+                collect_partial_int_locals(init, out);
+                collect_partial_int_locals(step, out);
+                collect_partial_int_locals(body, out);
+            }
+            Stmt::Block { body, .. } => collect_partial_int_locals(body, out),
+            Stmt::Return(_) => {}
+        }
+    }
+}
+
 fn collect_local_names(locals: &[LocalVar], stmts: &[Stmt], out: &mut BTreeSet<String>) {
     for l in locals {
         out.insert(cname(&l.name));
@@ -2430,5 +2500,181 @@ fn loop_range(
         (BinOp::Gt, false) if delta < 0 && start > bound => Some((name.clone(), bound + 1, start)),
         (BinOp::Ge, false) if delta < 0 && start >= bound => Some((name.clone(), bound, start)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use svcc_ir::hdl::{LvSel, Port};
+
+    #[test]
+    fn emit_sc_int_local_part_select_preserves_other_bits() {
+        let design = Design {
+            modules: vec![Module {
+                name: "int_partsel".into(),
+                definition: "int_partsel".into(),
+                params: Vec::new(),
+                ports: vec![
+                    Port {
+                        name: "a".into(),
+                        dir: Dir::In,
+                        ty: Ty::INT,
+                        scalar: false,
+                        dims: Vec::new(),
+                    },
+                    Port {
+                        name: "b".into(),
+                        dir: Dir::In,
+                        ty: Ty::unsigned(8),
+                        scalar: false,
+                        dims: Vec::new(),
+                    },
+                    Port {
+                        name: "bit_v".into(),
+                        dir: Dir::In,
+                        ty: Ty::BIT,
+                        scalar: true,
+                        dims: Vec::new(),
+                    },
+                    Port {
+                        name: "y".into(),
+                        dir: Dir::Out,
+                        ty: Ty::INT,
+                        scalar: false,
+                        dims: Vec::new(),
+                    },
+                ],
+                signals: Vec::new(),
+                functions: Vec::new(),
+                processes: vec![Process {
+                    name: "comb_0".into(),
+                    kind: ProcKind::Comb,
+                    locals: vec![
+                        LocalVar {
+                            name: "tmp".into(),
+                            ty: Ty::INT,
+                        },
+                        LocalVar {
+                            name: "plain".into(),
+                            ty: Ty::INT,
+                        },
+                    ],
+                    body: vec![
+                        Stmt::Assign {
+                            lhs: Lval {
+                                base: LvBase::Local {
+                                    name: "plain".into(),
+                                    ty: Ty::INT,
+                                },
+                                sel: None,
+                            },
+                            rhs: Expr::Sig {
+                                name: "a".into(),
+                                ty: Ty::INT,
+                            },
+                            nonblocking: false,
+                        },
+                        Stmt::Assign {
+                            lhs: Lval {
+                                base: LvBase::Local {
+                                    name: "tmp".into(),
+                                    ty: Ty::INT,
+                                },
+                                sel: None,
+                            },
+                            rhs: Expr::Local {
+                                name: "plain".into(),
+                                ty: Ty::INT,
+                            },
+                            nonblocking: false,
+                        },
+                        Stmt::Assign {
+                            lhs: Lval {
+                                base: LvBase::Local {
+                                    name: "tmp".into(),
+                                    ty: Ty::INT,
+                                },
+                                sel: Some(LvSel {
+                                    lo: 8,
+                                    lo_dyn: None,
+                                    w: 8,
+                                }),
+                            },
+                            rhs: Expr::Sig {
+                                name: "b".into(),
+                                ty: Ty::unsigned(8),
+                            },
+                            nonblocking: false,
+                        },
+                        Stmt::Assign {
+                            lhs: Lval {
+                                base: LvBase::Local {
+                                    name: "tmp".into(),
+                                    ty: Ty::INT,
+                                },
+                                sel: Some(LvSel {
+                                    lo: 3,
+                                    lo_dyn: None,
+                                    w: 1,
+                                }),
+                            },
+                            rhs: Expr::Sig {
+                                name: "bit_v".into(),
+                                ty: Ty::BIT,
+                            },
+                            nonblocking: false,
+                        },
+                        Stmt::Assign {
+                            lhs: Lval {
+                                base: LvBase::Sig {
+                                    name: "y".into(),
+                                    ty: Ty::INT,
+                                },
+                                sel: None,
+                            },
+                            rhs: Expr::Local {
+                                name: "tmp".into(),
+                                ty: Ty::INT,
+                            },
+                            nonblocking: false,
+                        },
+                    ],
+                    merged_from: 1,
+                    line: 0,
+                    column: 0,
+                    macro_expansion: None,
+                }],
+                instances: Vec::new(),
+                file: String::new(),
+                line: 0,
+                column: 0,
+                macro_expansion: None,
+            }],
+            tops: vec!["int_partsel".into()],
+            notes: Vec::new(),
+        };
+
+        let sc = emit_hdl_design(&design).expect("emit_hdl_design");
+        assert!(
+            sc.contains("sc_dt::sc_int<32> tmp;"),
+            "partially written Ty::INT local must be declared as sc_int<32>:\n{sc}"
+        );
+        assert!(
+            sc.contains("int plain = 0;"),
+            "ordinary Ty::INT local without partial writes should remain native int:\n{sc}"
+        );
+        assert!(
+            sc.contains("tmp.range(15, 8) = b.read();"),
+            "part-select write must preserve other bits via .range(15, 8):\n{sc}"
+        );
+        assert!(
+            sc.contains("tmp[3] = bit_v.read();"),
+            "bit-select write must preserve other bits via tmp[3]:\n{sc}"
+        );
+        assert!(
+            !sc.contains("tmp = bool(") && !sc.contains("tmp = bit_v.read();"),
+            "partial write must never overwrite the whole 32-bit local:\n{sc}"
+        );
     }
 }

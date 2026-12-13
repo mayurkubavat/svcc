@@ -831,3 +831,333 @@ endmodule
         err.message
     );
 }
+
+// =========================================================================
+// Wave 3B & 3C HVL/Interface Clauses (7 compile-and-execute C++17 tests)
+// =========================================================================
+
+#[test]
+fn sv_25_9_vif_packed_struct_emits_and_executes_cpp() {
+    let sv = r#"
+package vif_ps_pkg;
+  typedef struct packed {
+    logic [7:0]  tag;
+    logic [31:0] data0;
+  } pkt_t;
+endpackage
+
+interface vif_ps_if (input logic clk);
+  import vif_ps_pkg::*;
+  pkt_t        rx_pkt;
+  logic [39:0] rx_bits;
+endinterface
+
+class vif_drv_c;
+  import vif_ps_pkg::*;
+  virtual vif_ps_if vif;
+
+  task drive_pkt();
+    vif.rx_pkt.tag   <= 8'h33;
+    vif.rx_pkt.data0 <= 32'h7001_1ED7;
+    vif.rx_bits      <= {8'h33, 32'h7001_1ED7};
+  endtask
+endclass
+"#;
+    let hpp = svcc::sv_to_sc("vif_ps.sv", sv).expect("sv_to_sc vif_ps");
+    let main_cpp = r#"
+#include "vif_ps.hpp"
+#include <cassert>
+#include <cstdio>
+int main() {
+  vif_ps_if bus{};
+  vif_drv_c drv;
+  drv.vif = &bus;
+  drv.drive_pkt();
+  assert(static_cast<uint64_t>(bus.rx_pkt.tag) == 0x33ULL);
+  assert(static_cast<uint64_t>(bus.rx_pkt.data0) == 0x70011ED7ULL);
+  assert(bus.rx_pkt.pack_bits() == 0x3370011ED7ULL);
+  assert(static_cast<uint64_t>(bus.rx_bits) == 0x3370011ED7ULL);
+  std::puts("SVCC_VIF_PSTRUCT_EXEC_OK");
+  return 0;
+}
+"#;
+    let out = compile_and_run_cpp(
+        "sv_25_9_vif_pstruct",
+        &[("vif_ps.hpp", &hpp), ("main.cpp", main_cpp)],
+        &["-Werror"],
+    );
+    assert!(out.contains("SVCC_VIF_PSTRUCT_EXEC_OK"), "out={out}");
+}
+
+#[test]
+fn sv_20_6_2_class_bits_width_emits_and_executes_cpp() {
+    let sv = r#"
+package bits_pkg;
+  typedef struct packed {
+    logic [7:0]  tag;
+    logic [31:0] data0;
+  } pkt_t;
+endpackage
+
+module top;
+  import bits_pkg::*;
+  class chk_c;
+    function logic [63:0] pack_demo();
+      pkt_t p0;
+      logic [$bits(pkt_t)-1:0] flat;
+      p0.tag   = 8'h33;
+      p0.data0 = 32'h7001_1ED7;
+      flat     = p0;
+      return flat;
+    endfunction
+  endclass
+endmodule
+"#;
+    let hpp = svcc::sv_to_sc("class_bits.sv", sv).expect("sv_to_sc class_bits");
+    assert!(hpp.contains("sc_dt::sc_lv<40> flat"), "hpp=\n{hpp}");
+    let main_cpp = r#"
+#include "class_bits.hpp"
+#include <cassert>
+#include <cstdio>
+int main() {
+  static_assert(pkt_t::kBits == 40U, "$bits(pkt_t) must equal 40");
+  chk_c c;
+  uint64_t flat = c.pack_demo();
+  assert(flat == 0x3370011ED7ULL);
+  std::puts("SVCC_CLASS_BITS_WIDTH_EXEC_OK");
+  return 0;
+}
+"#;
+    let out = compile_and_run_cpp(
+        "sv_20_6_2_bits",
+        &[("class_bits.hpp", &hpp), ("main.cpp", main_cpp)],
+        &["-Werror"],
+    );
+    assert!(out.contains("SVCC_CLASS_BITS_WIDTH_EXEC_OK"), "out={out}");
+}
+
+#[test]
+fn sv_7_4_6_class_dyn_bitsel_emits_and_executes_cpp() {
+    let sv = r#"
+class bitset_c;
+  bit [63:0] mask;
+  function void set_bit(int idx);
+    mask[idx] = 1'b1;
+  endfunction
+endclass
+"#;
+    let hpp = svcc::sv_to_sc("dyn_bitsel.sv", sv).expect("sv_to_sc dyn_bitsel");
+    let main_cpp = r#"
+#include "dyn_bitsel.hpp"
+#include <cassert>
+#include <cstdio>
+int main() {
+  bitset_c b;
+  b.set_bit(0);
+  b.set_bit(49);
+  b.set_bit(61);
+  assert(b.mask == 0x2002000000000001ULL);
+  std::puts("SVCC_DYN_BITSEL_EXEC_OK");
+  return 0;
+}
+"#;
+    let out = compile_and_run_cpp(
+        "sv_7_4_6_dyn_bitsel",
+        &[("dyn_bitsel.hpp", &hpp), ("main.cpp", main_cpp)],
+        &["-Werror"],
+    );
+    assert!(out.contains("SVCC_DYN_BITSEL_EXEC_OK"), "out={out}");
+}
+
+#[test]
+fn sv_19_3_class_cg_ucis_emits_and_executes_cpp() {
+    let sv = r#"
+class cg_holder;
+  bit [1:0] v;
+  covergroup cg;
+    cp_v : coverpoint v {
+      bins b0 = {2'd0};
+      bins b1 = {2'd1};
+      bins b2 = {2'd2};
+      bins b3 = {2'd3};
+    }
+  endgroup
+  function void hit(bit [1:0] x);
+    v = x;
+    cg.sample();
+  endfunction
+endclass
+"#;
+    let hpp = svcc::sv_to_sc("class_cg.sv", sv).expect("sv_to_sc class_cg");
+    assert!(hpp.contains("this->svcc_sample_cg();"), "hpp=\n{hpp}");
+    let main_cpp = r#"
+#include "class_cg.hpp"
+#include <cassert>
+#include <cstdio>
+int main() {
+  cg_holder h;
+  h.hit(0); h.hit(1); h.hit(2); h.hit(3);
+  assert(h.svcc_cg_cg_ != nullptr);
+  assert(static_cast<uint64_t>(h.svcc_cg_cg_->sample_Point.v) == 3ULL);
+  std::puts("SVCC_CLASS_CG_EXEC_OK");
+  return 0;
+}
+"#;
+    let out = compile_and_run_cpp(
+        "sv_19_3_class_cg",
+        &[("class_cg.hpp", &hpp), ("main.cpp", main_cpp)],
+        &["-Werror"],
+    );
+    assert!(out.contains("SVCC_CLASS_CG_EXEC_OK"), "out={out}");
+}
+
+#[test]
+fn sv_7_2_class_struct_partsel_emits_and_executes_cpp() {
+    let sv = r#"
+package sp_pkg;
+  typedef struct packed { logic [15:0] hi; logic [15:0] lo; } s32_t;
+  typedef struct { int a; bit [7:0] b; } ustruct_t;
+endpackage
+
+class sp_c;
+  import sp_pkg::*;
+  bit [63:0] vec64;
+  s32_t      ps;
+  ustruct_t  us;
+
+  function void run_ops();
+    vec64         = 64'h0;
+    vec64[8 +: 8] = 8'hAB;
+    vec64[49]     = 1'b1;
+    ps            = 32'h0;
+    ps.hi         = 16'hCAFE;
+    ps.lo         = 16'hBEEF;
+    us.a          = 42;
+    us.b          = 8'h7F;
+  endfunction
+endclass
+"#;
+    let hpp = svcc::sv_to_sc("class_sp.sv", sv).expect("sv_to_sc class_sp");
+    let main_cpp = r#"
+#include "class_sp.hpp"
+#include <cassert>
+#include <cstdio>
+int main() {
+  sp_c c;
+  c.run_ops();
+  assert(c.vec64 == 0x000200000000AB00ULL);
+  assert(c.ps.pack_bits() == 0xCAFEBEEFULL);
+  assert(c.us.a == 42 && c.us.b == 0x7FU);
+  std::puts("SVCC_CLASS_SP_EXEC_OK");
+  return 0;
+}
+"#;
+    let out = compile_and_run_cpp(
+        "sv_7_2_class_sp",
+        &[("class_sp.hpp", &hpp), ("main.cpp", main_cpp)],
+        &["-Werror"],
+    );
+    assert!(out.contains("SVCC_CLASS_SP_EXEC_OK"), "out={out}");
+}
+
+#[test]
+fn sv_26_3_pkg_import_class_fn_emits_and_executes_cpp() {
+    let sv = r#"
+package base_fn_pkg;
+  typedef enum logic [2:0] {
+    KIND_A = 3'd1,
+    KIND_B = 3'd2
+  } kind_e;
+
+  function automatic logic [31:0] make_word(input logic [2:0] k, input logic [7:0] tag);
+    return {21'h0, tag, k};
+  endfunction
+
+  function automatic logic [2:0] get_kind(input logic [31:0] w);
+    return w[2:0];
+  endfunction
+endpackage
+
+package user_cls_pkg;
+  import base_fn_pkg::*;
+
+  class helper_c;
+    function logic [31:0] build(input logic [7:0] tag);
+      return make_word(KIND_B, tag);
+    endfunction
+
+    function logic [2:0] extract(input logic [31:0] w);
+      return get_kind(w);
+    endfunction
+  endclass
+endpackage
+"#;
+    let hpp = svcc::sv_to_sc("pkg_fn.sv", sv).expect("sv_to_sc pkg_fn");
+    let main_cpp = r#"
+#include "pkg_fn.hpp"
+#include <cassert>
+#include <cstdio>
+int main() {
+  helper_c h;
+  uint32_t w = h.build(0x5AU);
+  uint32_t k = h.extract(w);
+  assert(w == 0x000002D2U && k == 2U);
+  std::puts("SVCC_PKG_IMPORT_CLASS_FN_EXEC_OK");
+  return 0;
+}
+"#;
+    let out = compile_and_run_cpp(
+        "sv_26_3_pkg_fn",
+        &[("pkg_fn.hpp", &hpp), ("main.cpp", main_cpp)],
+        &["-Werror"],
+    );
+    assert!(
+        out.contains("SVCC_PKG_IMPORT_CLASS_FN_EXEC_OK"),
+        "out={out}"
+    );
+}
+
+#[test]
+fn sv_25_9_vif_task_timing_emits_and_executes_cpp() {
+    let sv = r#"
+interface tick_if (input logic clk);
+  int unsigned ticks_seen = 0;
+
+  task automatic wait_cycles(input int unsigned n);
+    repeat (n) begin
+      @(posedge clk);
+      ticks_seen++;
+    end
+  endtask
+endinterface
+
+class waiter_c;
+  virtual tick_if vif;
+
+  task run(input int unsigned n);
+    vif.wait_cycles(n);
+  endtask
+endclass
+"#;
+    let hpp = svcc::sv_to_sc("vif_task.sv", sv).expect("sv_to_sc vif_task");
+    let main_cpp = r#"
+#include "vif_task.hpp"
+#include <cassert>
+#include <cstdio>
+int main() {
+  tick_if bus{};
+  waiter_c w;
+  w.vif = &bus;
+  w.run(6U);
+  assert(bus.ticks_seen == 6U);
+  std::puts("SVCC_VIF_TASK_TIMING_EXEC_OK");
+  return 0;
+}
+"#;
+    let out = compile_and_run_cpp(
+        "sv_25_9_vif_task",
+        &[("vif_task.hpp", &hpp), ("main.cpp", main_cpp)],
+        &["-Werror"],
+    );
+    assert!(out.contains("SVCC_VIF_TASK_TIMING_EXEC_OK"), "out={out}");
+}

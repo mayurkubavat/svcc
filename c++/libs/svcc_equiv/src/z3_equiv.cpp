@@ -109,6 +109,7 @@ struct CycleFrame {
 
 CycleFrame EncodeNetlistCycle(Z3_context ctx, const Netlist& nl, uint32_t cycle,
                               const std::unordered_map<std::string, Z3_ast>& shared_inputs,
+                              const std::unordered_map<size_t, Z3_ast>& any_consts,
                               const std::vector<Z3_ast>& cur_states,
                               const std::vector<Z3_ast>& cur_mems, std::string_view side_tag) {
   CycleFrame frame;
@@ -130,9 +131,15 @@ CycleFrame EncodeNetlistCycle(Z3_context ctx, const Netlist& nl, uint32_t cycle,
         break;
       }
       case ValueKind::kAnySeq:
-      case ValueKind::kAnyConst:
         frame.values[vi] =
             MkFreshBv(ctx, sv::Format("{}_any{}_c{}", side_tag, vi, cycle), w);
+        break;
+      case ValueKind::kAnyConst:
+        if (auto it = any_consts.find(vi); it != any_consts.end()) {
+          frame.values[vi] = it->second;
+        } else {
+          frame.values[vi] = MkFreshBv(ctx, sv::Format("{}_anyconst{}", side_tag, vi), w);
+        }
         break;
       case ValueKind::kState:
         frame.values[vi] = cur_states[n.state_id.Index()];
@@ -207,22 +214,46 @@ CycleFrame EncodeNetlistCycle(Z3_context ctx, const Netlist& nl, uint32_t cycle,
             res = Z3_mk_bvnot(ctx, ResizeBv(ctx, a(0), w, n.is_signed));
             break;
           case NetOp::kShl:
-            res = Z3_mk_bvshl(ctx, ResizeBv(ctx, a(0), w, n.is_signed),
-                              ResizeBv(ctx, a(1), w, false));
-            break;
           case NetOp::kLShr:
-            res = Z3_mk_bvlshr(ctx, ResizeBv(ctx, a(0), w, false),
-                               ResizeBv(ctx, a(1), w, false));
+          case NetOp::kAShr: {
+            const bool is_ashr = (n.op == NetOp::kAShr);
+            const bool x_signed = is_ashr ? true : (n.op == NetOp::kShl ? n.is_signed : false);
+            Z3_ast x = ResizeBv(ctx, a(0), w, x_signed);
+            Z3_ast sh_raw = a(1);
+            const uint32_t bw = Z3_get_bv_sort_size(ctx, Z3_get_sort(ctx, sh_raw));
+            auto apply_shift = [&](Z3_ast sh) -> Z3_ast {
+              if (n.op == NetOp::kShl) {
+                return Z3_mk_bvshl(ctx, x, sh);
+              }
+              if (n.op == NetOp::kLShr) {
+                return Z3_mk_bvlshr(ctx, x, sh);
+              }
+              return Z3_mk_bvashr(ctx, x, sh);
+            };
+            if (bw > w) {
+              Z3_ast max_sh = Z3_mk_unsigned_int64(ctx, static_cast<uint64_t>(w - 1u),
+                                                   Z3_mk_bv_sort(ctx, bw));
+              Z3_ast ovf = Z3_mk_bvugt(ctx, sh_raw, max_sh);
+              Z3_ast sh_low = Z3_mk_extract(ctx, w - 1u, 0u, sh_raw);
+              Z3_ast ovf_val =
+                  is_ashr
+                      ? Z3_mk_bvashr(ctx, x,
+                                     Z3_mk_unsigned_int64(ctx, static_cast<uint64_t>(w - 1u),
+                                                          Z3_mk_bv_sort(ctx, w)))
+                      : Z3_mk_unsigned_int64(ctx, 0u, Z3_mk_bv_sort(ctx, w));
+              res = Z3_mk_ite(ctx, ovf, ovf_val, apply_shift(sh_low));
+            } else {
+              res = apply_shift(ResizeBv(ctx, sh_raw, w, false));
+            }
             break;
-          case NetOp::kAShr:
-            res = Z3_mk_bvashr(ctx, ResizeBv(ctx, a(0), w, true),
-                               ResizeBv(ctx, a(1), w, false));
-            break;
+          }
           case NetOp::kEq:
           case NetOp::kCaseEq: {
             Z3_ast x = a(0);
             Z3_ast y = a(1);
-            align_bin(x, y, false);
+            const bool both_signed =
+                nl.values[n.args[0].Index()].is_signed && nl.values[n.args[1].Index()].is_signed;
+            align_bin(x, y, both_signed);
             res = BoolToBv1(ctx, Z3_mk_eq(ctx, x, y));
             break;
           }
@@ -230,7 +261,9 @@ CycleFrame EncodeNetlistCycle(Z3_context ctx, const Netlist& nl, uint32_t cycle,
           case NetOp::kCaseNeq: {
             Z3_ast x = a(0);
             Z3_ast y = a(1);
-            align_bin(x, y, false);
+            const bool both_signed =
+                nl.values[n.args[0].Index()].is_signed && nl.values[n.args[1].Index()].is_signed;
+            align_bin(x, y, both_signed);
             res = BoolToBv1(ctx, Z3_mk_not(ctx, Z3_mk_eq(ctx, x, y)));
             break;
           }
@@ -456,10 +489,23 @@ Result<EquivResult> ProveNetlistEquiv(const Netlist& lhs, const Netlist& rhs,
     return mems;
   };
 
+  auto mk_any_consts = [](Z3_context c, const Netlist& nl, std::string_view tag) {
+    std::unordered_map<size_t, Z3_ast> ac;
+    for (size_t vi = 0; vi < nl.values.size(); ++vi) {
+      if (nl.values[vi].kind == ValueKind::kAnyConst) {
+        const uint32_t w = nl.values[vi].width == 0 ? 1u : nl.values[vi].width;
+        ac[vi] = MkFreshBv(c, sv::Format("{}_anyconst_{}", tag, vi), w);
+      }
+    }
+    return ac;
+  };
+
   std::vector<Z3_ast> lhs_st = mk_init_states(lhs, "lhs");
   std::vector<Z3_ast> rhs_st = mk_init_states(rhs, "rhs");
   std::vector<Z3_ast> lhs_mem = mk_init_mems(lhs);
   std::vector<Z3_ast> rhs_mem = mk_init_mems(rhs);
+  const std::unordered_map<size_t, Z3_ast> lhs_any_consts = mk_any_consts(ctx, lhs, "lhs");
+  const std::unordered_map<size_t, Z3_ast> rhs_any_consts = mk_any_consts(ctx, rhs, "rhs");
 
   std::vector<std::unordered_map<std::string, Z3_ast>> cycle_inputs(depth);
   std::vector<CycleFrame> lhs_frames;
@@ -472,8 +518,10 @@ Result<EquivResult> ProveNetlistEquiv(const Netlist& lhs, const Netlist& rhs,
         cycle_inputs[k][p.name] = MkFreshBv(ctx, sv::Format("in_{}_c{}", p.name, k), p.width);
       }
     }
-    CycleFrame lf = EncodeNetlistCycle(ctx, lhs, k, cycle_inputs[k], lhs_st, lhs_mem, "lhs");
-    CycleFrame rf = EncodeNetlistCycle(ctx, rhs, k, cycle_inputs[k], rhs_st, rhs_mem, "rhs");
+    CycleFrame lf =
+        EncodeNetlistCycle(ctx, lhs, k, cycle_inputs[k], lhs_any_consts, lhs_st, lhs_mem, "lhs");
+    CycleFrame rf =
+        EncodeNetlistCycle(ctx, rhs, k, cycle_inputs[k], rhs_any_consts, rhs_st, rhs_mem, "rhs");
     for (const auto& [lp, rp] : matched_outs) {
       Z3_ast lv = lf.values[lp->value.Index()];
       Z3_ast rv = rf.values[rp->value.Index()];
@@ -557,8 +605,12 @@ Result<EquivResult> ProveNetlistEquiv(const Netlist& lhs, const Netlist& rhs,
       for (size_t i = 0; i < lhs.states.size(); ++i) {
         shared_st.push_back(MkFreshBv(ictx, sv::Format("ind_s{}", i), lhs.states[i].width));
       }
-      CycleFrame lf = EncodeNetlistCycle(ictx, lhs, 0, ind_inputs, shared_st, {}, "lhs");
-      CycleFrame rf = EncodeNetlistCycle(ictx, rhs, 0, ind_inputs, shared_st, {}, "rhs");
+      const std::unordered_map<size_t, Z3_ast> ind_lhs_ac = mk_any_consts(ictx, lhs, "lhs");
+      const std::unordered_map<size_t, Z3_ast> ind_rhs_ac = mk_any_consts(ictx, rhs, "rhs");
+      CycleFrame lf =
+          EncodeNetlistCycle(ictx, lhs, 0, ind_inputs, ind_lhs_ac, shared_st, {}, "lhs");
+      CycleFrame rf =
+          EncodeNetlistCycle(ictx, rhs, 0, ind_inputs, ind_rhs_ac, shared_st, {}, "rhs");
       std::vector<Z3_ast> diffs;
       for (const auto& [lp, rp] : matched_outs) {
         diffs.push_back(

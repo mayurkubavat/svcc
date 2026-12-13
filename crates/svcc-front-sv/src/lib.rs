@@ -18,10 +18,10 @@ use std::time::Instant;
 use svcc_ir::{
     BinKind, ClassDecl, ClockingDecl, ConstraintBlock, CovBin, CovergroupDecl, CoverpointDecl,
     CrossDecl, CrvArena, DpiDecl, EnumDecl, FieldDecl, FieldOps, Frontend, FrontendMetrics,
-    IrModule, IrType, JoinKind, MacroCallProvenance, MethodDecl, OwnershipMode, PhaseKind,
-    Provenance, RalFieldMeta, RalMapSpec, RalRegInstance, ScalarKind, SchedOp, SourceLang,
-    StructDecl, StructFieldDecl, SubComponentDecl, SvaPropertyDecl, SvccError, TlmConnection,
-    TlmPortDecl, TlmPortKind, UvmRole,
+    InterfaceDecl, IrModule, IrType, JoinKind, MacroCallProvenance, MethodDecl, OwnershipMode,
+    PackageFuncDecl, PhaseKind, Provenance, RalFieldMeta, RalMapSpec, RalRegInstance, ScalarKind,
+    SchedOp, SourceLang, StructDecl, StructFieldDecl, SubComponentDecl, SvaPropertyDecl, SvccError,
+    TlmConnection, TlmPortDecl, TlmPortKind, UvmRole,
 };
 use svcc_svlang::edition::EditionPolicy;
 use svcc_svlang::model::extract_ral_blocks;
@@ -144,12 +144,17 @@ impl Frontend for SvFrontend {
         let mut total_covergroups = 0usize;
 
         let mut cst_classes: HashMap<String, (&Tree, NodeId)> = HashMap::new();
+        let mut cst_interfaces: Vec<(&Tree, NodeId)> = Vec::new();
+        let mut cst_pkg_funcs: Vec<(String, &Tree, NodeId)> = Vec::new();
         let mut named_sva_props: HashMap<String, String> = HashMap::new();
         for tree in trees {
             collect_top_cst_items(
                 tree,
                 tree.root,
+                None,
                 &mut cst_classes,
+                &mut cst_interfaces,
+                &mut cst_pkg_funcs,
                 &mut module.enums,
                 &mut module.structs,
                 &mut module.dpi_decls,
@@ -168,6 +173,14 @@ impl Frontend for SvFrontend {
             .map(|e| (e.name.clone(), e.width))
             .collect();
         let struct_names: HashSet<String> = module.structs.iter().map(|s| s.name.clone()).collect();
+        let struct_widths: HashMap<String, u32> = module
+            .structs
+            .iter()
+            .map(|s| {
+                let total: u32 = s.fields.iter().map(|f| f.ty.width.max(1)).sum();
+                (s.name.clone(), total.max(1))
+            })
+            .collect();
         let mut enum_consts: Vec<(String, u64, u32)> = module
             .enums
             .iter()
@@ -187,6 +200,35 @@ impl Frontend for SvFrontend {
 
         let clocking_names: HashSet<String> =
             module.clockings.iter().map(|c| c.name.clone()).collect();
+
+        // Lower collected package-level functions (`package P; function ... endfunction`).
+        for (pkg_name, tree, fn_node) in &cst_pkg_funcs {
+            if let Some(pf) = extract_package_func_from_cst(
+                pkg_name,
+                tree,
+                *fn_node,
+                &clocking_names,
+                &enum_widths,
+                &struct_names,
+                &struct_widths,
+            ) {
+                module.package_funcs.push(pf);
+            }
+        }
+
+        // Lower collected `interface` declarations (signals, packed structs, BFM tasks/functions).
+        for (tree, if_node) in &cst_interfaces {
+            if let Some(iface) = extract_interface_from_cst(
+                tree,
+                *if_node,
+                &clocking_names,
+                &enum_widths,
+                &struct_names,
+                &struct_widths,
+            ) {
+                module.interfaces.push(iface);
+            }
+        }
 
         // Collect all user class names & roles first so component children & derived classes resolve
         let mut known_component_classes: HashSet<String> = HashSet::new();
@@ -338,10 +380,28 @@ impl Frontend for SvFrontend {
                         prop.ty.clone()
                     };
                     let pty = resolved_ty.trim();
-                    if pty == "uvm_reg_field"
-                        || prop.is_virtual_interface
-                        || covergroups.iter().any(|cg| cg.name == prop.name)
-                    {
+                    if pty == "uvm_reg_field" || covergroups.iter().any(|cg| cg.name == prop.name) {
+                        continue;
+                    }
+                    if prop.is_virtual_interface || pty.starts_with("virtual ") {
+                        let raw_vif = written_property_type(cst_entry, &prop.name)
+                            .unwrap_or_else(|| pty.to_string());
+                        if let Some(iface_name) = parse_virtual_interface_name(&raw_vif) {
+                            fields.push(FieldDecl {
+                                name: prop.name.clone(),
+                                ty: IrType {
+                                    kind: ScalarKind::VirtualInterface(iface_name),
+                                    width: 64,
+                                    signed: false,
+                                    is_four_state: false,
+                                },
+                                is_rand: false,
+                                is_randc: false,
+                                ops: FieldOps::default(),
+                                ral_meta: None,
+                                macro_use: None,
+                            });
+                        }
                         continue;
                     }
                     if let Some(port) = parse_tlm_port_decl(&prop.name, pty) {
@@ -357,8 +417,12 @@ impl Frontend for SvFrontend {
                         continue;
                     }
                     let decl_dims = property_unpacked_dims(cst_entry, &prop.name);
-                    let mut ty =
-                        parse_sv_property_type_with_structs(pty, &enum_widths, &struct_names);
+                    let mut ty = parse_sv_property_type_with_structs(
+                        pty,
+                        &enum_widths,
+                        &struct_names,
+                        &struct_widths,
+                    );
                     if let Some(dim) = decl_dims {
                         ty = wrap_sv_aggregate_dim(ty, &dim, &enum_widths, &struct_names);
                     }
@@ -382,6 +446,7 @@ impl Frontend for SvFrontend {
                             cls_node,
                             &enum_widths,
                             &struct_names,
+                            &struct_widths,
                         ));
                     }
                 }
@@ -412,7 +477,17 @@ impl Frontend for SvFrontend {
 
             let tlm_connections = extract_tlm_connections_from_source(source, &cls.name);
             let cst_method_bodies = cst_entry
-                .map(|(tree, cls_node)| extract_cst_method_bodies(tree, cls_node, &clocking_names))
+                .map(|(tree, cls_node)| {
+                    extract_cst_method_bodies(
+                        tree,
+                        cls_node,
+                        &clocking_names,
+                        matches!(role, UvmRole::Reg | UvmRole::RegBlock),
+                        &enum_widths,
+                        &struct_names,
+                        &struct_widths,
+                    )
+                })
                 .unwrap_or_default();
             let cst_method_sigs = cst_entry
                 .map(|(tree, cls_node)| extract_cst_method_sigs(tree, cls_node))
@@ -498,6 +573,88 @@ impl Frontend for SvFrontend {
             });
         }
 
+        // Recover module-scoped or local classes present in CST but omitted by `sv-semantic`.
+        let mut cst_class_names: Vec<String> = cst_classes.keys().cloned().collect();
+        cst_class_names.sort();
+        for cname in cst_class_names {
+            if module.classes.iter().any(|c| c.name == cname) {
+                continue;
+            }
+            let (tree, cls_node) = cst_classes[&cname];
+            let mut covergroups = Vec::new();
+            for ch in tree.children(cls_node) {
+                if tree.kind(ch) == SyntaxKind::CovergroupDecl {
+                    if let Some(cg) = extract_covergroup_from_cst(tree, ch) {
+                        total_covergroups += 1;
+                        covergroups.push(cg);
+                    }
+                }
+            }
+            let fields =
+                extract_cst_fields(tree, cls_node, &enum_widths, &struct_names, &struct_widths);
+            let cst_method_sigs = extract_cst_method_sigs(tree, cls_node);
+            let cst_method_bodies = extract_cst_method_bodies(
+                tree,
+                cls_node,
+                &clocking_names,
+                false,
+                &enum_widths,
+                &struct_names,
+                &struct_widths,
+            );
+            let mut mnames: Vec<String> = cst_method_sigs.keys().cloned().collect();
+            mnames.sort();
+            let methods: Vec<MethodDecl> = mnames
+                .into_iter()
+                .map(|mname| {
+                    let (is_pure, is_task, ret_ty, params) = cst_method_sigs[&mname].clone();
+                    MethodDecl {
+                        name: mname.clone(),
+                        phase: PhaseKind::Custom,
+                        is_task,
+                        is_virtual: is_pure,
+                        is_pure_virtual: is_pure,
+                        return_type: ret_ty,
+                        params,
+                        body_ops: cst_method_bodies.get(&mname).cloned().unwrap_or_default(),
+                    }
+                })
+                .collect();
+            module.classes.push(ClassDecl {
+                name: cname,
+                package_or_namespace: String::new(),
+                role: UvmRole::PlainClass,
+                base_class: extract_cst_extends(tree, cls_node).0,
+                item_type: None,
+                type_params: extract_cst_type_params(tree, cls_node),
+                implements: extract_cst_implements(tree, cls_node),
+                registered_callbacks: Vec::new(),
+                ownership: OwnershipMode::SvGcHandle,
+                sv_signedness: true,
+                needs_value_copy_ctor: false,
+                synthesize_field_methods: false,
+                reg_width_bits: None,
+                ral_map: None,
+                subcomponents: Vec::new(),
+                tlm_ports: Vec::new(),
+                tlm_connections: Vec::new(),
+                fields,
+                constraints: Vec::new(),
+                covergroups,
+                methods,
+                provenance: Provenance {
+                    source_lang: Some(SourceLang::SystemVerilogUvm),
+                    file: filename.to_string(),
+                    line: 0,
+                    column: 0,
+                    end_line: 0,
+                    end_column: 0,
+                    original_macros: Vec::new(),
+                    macro_uses: Vec::new(),
+                },
+            });
+        }
+
         if self.fail_on_syntax_error {
             validate_interface_classes(&module, &cst_classes)?;
             validate_duplicate_default_clockings(trees)?;
@@ -550,7 +707,10 @@ fn collect_oracle_param_consts(
 fn collect_top_cst_items<'a>(
     tree: &'a Tree,
     node: NodeId,
+    cur_pkg: Option<&str>,
     cst_classes: &mut HashMap<String, (&'a Tree, NodeId)>,
+    cst_interfaces: &mut Vec<(&'a Tree, NodeId)>,
+    cst_pkg_funcs: &mut Vec<(String, &'a Tree, NodeId)>,
     enums: &mut Vec<EnumDecl>,
     structs: &mut Vec<StructDecl>,
     dpi_decls: &mut Vec<DpiDecl>,
@@ -562,6 +722,67 @@ fn collect_top_cst_items<'a>(
     total_cgs: &mut usize,
 ) {
     match tree.kind(node) {
+        SyntaxKind::PackageDecl => {
+            let pkg_name = tree
+                .child(node, SyntaxKind::Name)
+                .map(|n| tree.bare_text(n).trim().to_string())
+                .unwrap_or_default();
+            for ch in tree.children(node) {
+                collect_top_cst_items(
+                    tree,
+                    ch,
+                    Some(&pkg_name),
+                    cst_classes,
+                    cst_interfaces,
+                    cst_pkg_funcs,
+                    enums,
+                    structs,
+                    dpi_decls,
+                    clockings,
+                    named_props,
+                    sva_props,
+                    module_names,
+                    standalone_cgs,
+                    total_cgs,
+                );
+            }
+        }
+        SyntaxKind::InterfaceDecl => {
+            cst_interfaces.push((tree, node));
+            for ch in tree.children(node) {
+                if matches!(
+                    tree.kind(ch),
+                    SyntaxKind::TypedefDecl
+                        | SyntaxKind::ClockingDecl
+                        | SyntaxKind::PropertyDecl
+                        | SyntaxKind::ConcurrentAssert
+                        | SyntaxKind::CovergroupDecl
+                ) {
+                    collect_top_cst_items(
+                        tree,
+                        ch,
+                        None,
+                        cst_classes,
+                        cst_interfaces,
+                        cst_pkg_funcs,
+                        enums,
+                        structs,
+                        dpi_decls,
+                        clockings,
+                        named_props,
+                        sva_props,
+                        module_names,
+                        standalone_cgs,
+                        total_cgs,
+                    );
+                }
+            }
+        }
+        SyntaxKind::FunctionDecl => {
+            if let Some(pname) = cur_pkg {
+                cst_pkg_funcs.push((pname.to_string(), tree, node));
+            }
+        }
         SyntaxKind::ModuleDecl => {
             if let Some(nm) = tree.child(node, SyntaxKind::Name) {
                 let name = tree.bare_text(nm).trim().to_string();
@@ -573,7 +794,10 @@ fn collect_top_cst_items<'a>(
                 collect_top_cst_items(
                     tree,
                     ch,
+                    None,
                     cst_classes,
+                    cst_interfaces,
+                    cst_pkg_funcs,
                     enums,
                     structs,
                     dpi_decls,
@@ -632,7 +856,10 @@ fn collect_top_cst_items<'a>(
                 collect_top_cst_items(
                     tree,
                     ch,
+                    cur_pkg,
                     cst_classes,
+                    cst_interfaces,
+                    cst_pkg_funcs,
                     enums,
                     structs,
                     dpi_decls,
@@ -646,6 +873,204 @@ fn collect_top_cst_items<'a>(
             }
         }
     }
+}
+
+fn parse_virtual_interface_name(raw_ty: &str) -> Option<String> {
+    let t = raw_ty.trim();
+    let rest = t.strip_prefix("virtual")?.trim();
+    let rest = rest
+        .strip_prefix("interface")
+        .map(str::trim)
+        .unwrap_or(rest);
+    let name = rest
+        .split(|c: char| c.is_whitespace() || c == '#' || c == '.')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn extract_package_func_from_cst(
+    pkg_name: &str,
+    tree: &Tree,
+    fn_node: NodeId,
+    clocking_names: &HashSet<String>,
+    enum_widths: &HashMap<String, u32>,
+    struct_names: &HashSet<String>,
+    struct_widths: &HashMap<String, u32>,
+) -> Option<PackageFuncDecl> {
+    let nm = tree.child(fn_node, SyntaxKind::Name)?;
+    let fname = tree.bare_text(nm).trim().to_string();
+    if fname.is_empty() || fname.contains("::") {
+        return None;
+    }
+    let raw = tree.text(fn_node);
+    let header = raw.split(';').next().unwrap_or(&raw).trim();
+    let after_fn = header
+        .split_once("function")
+        .map(|x| x.1.trim())
+        .unwrap_or("");
+    let before_name = after_fn
+        .split_once(&fname)
+        .map(|x| x.0.trim())
+        .unwrap_or("");
+    let clean_ret = before_name
+        .strip_prefix("automatic")
+        .or_else(|| before_name.strip_prefix("static"))
+        .unwrap_or(before_name)
+        .trim();
+    let return_type = sv_simple_type_to_cpp(clean_ret);
+    let mut params = Vec::new();
+    if let (Some(lp), Some(rp)) = (header.find('('), header.rfind(')')) {
+        let ps = header[lp + 1..rp].trim();
+        if !ps.is_empty() {
+            for p in ps.split(',') {
+                let pt = p
+                    .trim()
+                    .strip_prefix("input ")
+                    .or_else(|| p.trim().strip_prefix("output "))
+                    .or_else(|| p.trim().strip_prefix("inout "))
+                    .unwrap_or(p.trim())
+                    .trim();
+                let mut toks: Vec<&str> = pt.split_whitespace().collect();
+                if let Some(pname) = toks.pop() {
+                    let pty = sv_simple_type_to_cpp(&toks.join(" "));
+                    params.push((pty, pname.to_string()));
+                }
+            }
+        }
+    }
+    let body_ops = tree
+        .child(fn_node, SyntaxKind::Body)
+        .map(|b| {
+            lower_stmt_children(
+                tree,
+                b,
+                clocking_names,
+                enum_widths,
+                struct_names,
+                struct_widths,
+            )
+        })
+        .unwrap_or_default();
+    Some(PackageFuncDecl {
+        pkg_name: pkg_name.to_string(),
+        name: fname,
+        return_type,
+        params,
+        body_ops,
+    })
+}
+
+fn extract_interface_from_cst(
+    tree: &Tree,
+    if_node: NodeId,
+    clocking_names: &HashSet<String>,
+    enum_widths: &HashMap<String, u32>,
+    struct_names: &HashSet<String>,
+    struct_widths: &HashMap<String, u32>,
+) -> Option<InterfaceDecl> {
+    let nm = tree.child(if_node, SyntaxKind::Name)?;
+    let name = tree.bare_text(nm).trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let mut ports = Vec::new();
+    let raw = tree.text(if_node);
+    let header = raw.split(';').next().unwrap_or(&raw);
+    if let (Some(lp), Some(rp)) = (header.find('('), header.rfind(')')) {
+        for p in header[lp + 1..rp].split(',') {
+            let pt = p
+                .trim()
+                .strip_prefix("input ")
+                .or_else(|| p.trim().strip_prefix("output "))
+                .or_else(|| p.trim().strip_prefix("inout "))
+                .unwrap_or(p.trim())
+                .trim();
+            let mut toks = pt.rsplitn(2, char::is_whitespace);
+            if let (Some(pname), Some(pty_s)) = (toks.next(), toks.next()) {
+                let ty = parse_sv_property_type_with_structs(
+                    pty_s.trim(),
+                    enum_widths,
+                    struct_names,
+                    struct_widths,
+                );
+                ports.push((pname.trim().to_string(), ty));
+            }
+        }
+    }
+    let mut signals = Vec::new();
+    for ch in tree.children(if_node) {
+        if tree.kind(ch) != SyntaxKind::DataDecl {
+            continue;
+        }
+        let Some(dt_node) = tree.child(ch, SyntaxKind::DataType) else {
+            continue;
+        };
+        let dt_txt = tree.text(dt_node);
+        for d in tree.children(ch) {
+            if tree.kind(d) != SyntaxKind::Declarator {
+                continue;
+            }
+            let Some(sn) = tree.child(d, SyntaxKind::Name) else {
+                continue;
+            };
+            let sname = tree.bare_text(sn).trim().to_string();
+            let ty = parse_sv_property_type_with_structs(
+                &dt_txt,
+                enum_widths,
+                struct_names,
+                struct_widths,
+            );
+            let decl_txt = tree.text(d);
+            let default_expr = decl_txt
+                .split_once('=')
+                .map(|(_, r)| sv_default_to_cpp(r.trim()));
+            signals.push(StructFieldDecl {
+                name: sname,
+                ty,
+                default_expr,
+            });
+        }
+    }
+    let sigs = extract_cst_method_sigs(tree, if_node);
+    let bodies = extract_cst_method_bodies(
+        tree,
+        if_node,
+        clocking_names,
+        false,
+        enum_widths,
+        struct_names,
+        struct_widths,
+    );
+    let mut mnames: Vec<String> = sigs.keys().cloned().collect();
+    mnames.sort();
+    let methods = mnames
+        .into_iter()
+        .map(|mname| {
+            let (is_pure, is_task, ret_ty, params) = sigs[&mname].clone();
+            MethodDecl {
+                name: mname.clone(),
+                phase: PhaseKind::Custom,
+                is_task,
+                is_virtual: false,
+                is_pure_virtual: is_pure,
+                return_type: ret_ty,
+                params,
+                body_ops: bodies.get(&mname).cloned().unwrap_or_default(),
+            }
+        })
+        .collect();
+    Some(InterfaceDecl {
+        name,
+        ports,
+        signals,
+        methods,
+    })
 }
 
 fn parse_typedef_struct(raw: &str) -> Option<StructDecl> {
@@ -809,6 +1234,18 @@ fn sv_simple_type_to_cpp(sv_ty: &str) -> String {
         "chandle" => "void*".into(),
         other => {
             if other.starts_with("bit") || other.starts_with("logic") {
+                if let (Some(lb), Some(rb)) = (other.find('['), other.rfind(']')) {
+                    if let Some((msb_s, lsb_s)) = other[lb + 1..rb].split_once(':') {
+                        if let (Ok(msb), Ok(lsb)) =
+                            (msb_s.trim().parse::<i64>(), lsb_s.trim().parse::<i64>())
+                        {
+                            let w = ((msb - lsb).unsigned_abs() as u32) + 1;
+                            if w > 32 {
+                                return "uint64_t".into();
+                            }
+                        }
+                    }
+                }
                 "uint32_t".into()
             } else {
                 other.to_string()
@@ -1140,10 +1577,15 @@ fn extract_tlm_connections_from_source(source: &str, class_name: &str) -> Vec<Tl
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_cst_method_bodies(
     tree: &Tree,
     cls_node: NodeId,
     clocking_names: &HashSet<String>,
+    skip_build: bool,
+    enum_widths: &HashMap<String, u32>,
+    struct_names: &HashSet<String>,
+    struct_widths: &HashMap<String, u32>,
 ) -> HashMap<String, Vec<SchedOp>> {
     let mut map = HashMap::new();
     for ch in tree.children(cls_node) {
@@ -1153,11 +1595,20 @@ fn extract_cst_method_bodies(
                 continue;
             };
             let mname = tree.bare_text(nm).trim().to_string();
-            if matches!(mname.as_str(), "new" | "build" | "do_copy" | "do_compare") {
+            if matches!(mname.as_str(), "new" | "do_copy" | "do_compare")
+                || (skip_build && mname == "build")
+            {
                 continue;
             }
             if let Some(body_node) = tree.child(ch, SyntaxKind::Body) {
-                let mut ops = lower_stmt_children(tree, body_node, clocking_names);
+                let mut ops = lower_stmt_children(
+                    tree,
+                    body_node,
+                    clocking_names,
+                    enum_widths,
+                    struct_names,
+                    struct_widths,
+                );
                 if mname == "build_phase" {
                     // Keep only explicit config_db / factory override ops in build_phase (subcomp creation is auto-emitted)
                     ops.retain(|op| {
@@ -1258,6 +1709,7 @@ fn extract_cst_fields(
     cls_node: NodeId,
     enum_widths: &HashMap<String, u32>,
     struct_names: &HashSet<String>,
+    struct_widths: &HashMap<String, u32>,
 ) -> Vec<FieldDecl> {
     let mut fields = Vec::new();
     for ch in tree.children(cls_node) {
@@ -1279,7 +1731,21 @@ fn extract_cst_fields(
                 continue;
             };
             let fname = tree.bare_text(nm).trim().to_string();
-            let mut ty = parse_sv_property_type_with_structs(&dt_txt, enum_widths, struct_names);
+            let mut ty = if let Some(iface) = parse_virtual_interface_name(&dt_txt) {
+                IrType {
+                    kind: ScalarKind::VirtualInterface(iface),
+                    width: 64,
+                    signed: false,
+                    is_four_state: false,
+                }
+            } else {
+                parse_sv_property_type_with_structs(
+                    &dt_txt,
+                    enum_widths,
+                    struct_names,
+                    struct_widths,
+                )
+            };
             if let Some(dim) = tree.child(d, SyntaxKind::Dim) {
                 let dim_s = tree.text(dim);
                 ty = wrap_sv_aggregate_dim(ty, &dim_s, enum_widths, struct_names);
@@ -1446,10 +1912,21 @@ fn lower_stmt_children(
     tree: &Tree,
     container: NodeId,
     clocking_names: &HashSet<String>,
+    enum_widths: &HashMap<String, u32>,
+    struct_names: &HashSet<String>,
+    struct_widths: &HashMap<String, u32>,
 ) -> Vec<SchedOp> {
     let mut ops = Vec::new();
     for stmt in tree.children(container) {
-        lower_single_stmt(tree, stmt, clocking_names, &mut ops);
+        lower_single_stmt(
+            tree,
+            stmt,
+            clocking_names,
+            enum_widths,
+            struct_names,
+            struct_widths,
+            &mut ops,
+        );
     }
     // Fold `Fork { JoinAny, .. }` immediately followed by `DisableFork` into `cancel_on_exit = true`
     let mut folded: Vec<SchedOp> = Vec::with_capacity(ops.len());
@@ -1469,12 +1946,51 @@ fn lower_single_stmt(
     tree: &Tree,
     stmt: NodeId,
     clocking_names: &HashSet<String>,
+    enum_widths: &HashMap<String, u32>,
+    struct_names: &HashSet<String>,
+    struct_widths: &HashMap<String, u32>,
     out: &mut Vec<SchedOp>,
 ) {
     match tree.kind(stmt) {
         SyntaxKind::SeqBlock | SyntaxKind::Body => {
             for ch in tree.children(stmt) {
-                lower_single_stmt(tree, ch, clocking_names, out);
+                lower_single_stmt(
+                    tree,
+                    ch,
+                    clocking_names,
+                    enum_widths,
+                    struct_names,
+                    struct_widths,
+                    out,
+                );
+            }
+        }
+        SyntaxKind::DataDecl => {
+            if let Some(dt_node) = tree.child(stmt, SyntaxKind::DataType) {
+                let dt_txt = tree.text(dt_node);
+                let ty = parse_sv_property_type_with_structs(
+                    &dt_txt,
+                    enum_widths,
+                    struct_names,
+                    struct_widths,
+                );
+                for d in tree.children(stmt) {
+                    if tree.kind(d) != SyntaxKind::Declarator {
+                        continue;
+                    }
+                    if let Some(nm) = tree.child(d, SyntaxKind::Name) {
+                        let vname = tree.bare_text(nm).trim().to_string();
+                        let decl_txt = tree.text(d);
+                        let init = decl_txt
+                            .split_once('=')
+                            .map(|(_, r)| sv_default_to_cpp(r.trim()));
+                        out.push(SchedOp::LocalDecl {
+                            ty: ty.clone(),
+                            name: vname,
+                            init,
+                        });
+                    }
+                }
             }
         }
         SyntaxKind::ParBlock => {
@@ -1489,7 +2005,15 @@ fn lower_single_stmt(
             let mut branches = Vec::new();
             for ch in tree.children(stmt) {
                 let mut b_ops = Vec::new();
-                lower_single_stmt(tree, ch, clocking_names, &mut b_ops);
+                lower_single_stmt(
+                    tree,
+                    ch,
+                    clocking_names,
+                    enum_widths,
+                    struct_names,
+                    struct_widths,
+                    &mut b_ops,
+                );
                 if !b_ops.is_empty() {
                     branches.push(b_ops);
                 }
@@ -1518,7 +2042,15 @@ fn lower_single_stmt(
             }
             for ch in tree.children(stmt) {
                 if tree.kind(ch) != SyntaxKind::TimingControl {
-                    lower_single_stmt(tree, ch, clocking_names, out);
+                    lower_single_stmt(
+                        tree,
+                        ch,
+                        clocking_names,
+                        enum_widths,
+                        struct_names,
+                        struct_widths,
+                        out,
+                    );
                 }
             }
         }
@@ -1530,12 +2062,27 @@ fn lower_single_stmt(
             let trimmed = raw.trim();
             if let Some(rest) = trimmed.strip_prefix("repeat") {
                 if let (Some(lp), Some(rp)) = (rest.find('('), rest.find(')')) {
-                    let count = rest[lp + 1..rp].trim().parse::<u32>().unwrap_or(1);
+                    let count_str = rest[lp + 1..rp].trim();
                     let mut body = Vec::new();
                     for ch in tree.children(stmt) {
-                        lower_single_stmt(tree, ch, clocking_names, &mut body);
+                        lower_single_stmt(
+                            tree,
+                            ch,
+                            clocking_names,
+                            enum_widths,
+                            struct_names,
+                            struct_widths,
+                            &mut body,
+                        );
                     }
-                    out.push(SchedOp::Repeat { count, body });
+                    if let Ok(count) = count_str.parse::<u32>() {
+                        out.push(SchedOp::Repeat { count, body });
+                    } else {
+                        out.push(SchedOp::RepeatExpr {
+                            count_expr: count_str.to_string(),
+                            body,
+                        });
+                    }
                 }
             }
         }
@@ -1818,25 +2365,51 @@ fn map_phase_kind(name: &str, sv_phase: SvPhaseKind) -> PhaseKind {
 }
 
 pub fn parse_sv_property_type(raw_ty: &str, enum_widths: &HashMap<String, u32>) -> IrType {
-    parse_sv_property_type_with_structs(raw_ty, enum_widths, &HashSet::new())
+    parse_sv_property_type_with_structs(raw_ty, enum_widths, &HashSet::new(), &HashMap::new())
+}
+
+fn eval_bits_range_bound(bound: &str, struct_widths: &HashMap<String, u32>) -> Option<i64> {
+    let b = bound.trim();
+    if let Ok(v) = b.parse::<i64>() {
+        return Some(v);
+    }
+    if let Some(rest) = b.strip_prefix("$bits(") {
+        if let Some((ty_part, tail)) = rest.split_once(')') {
+            let bare = ty_part.trim().rsplit("::").next().unwrap_or(ty_part.trim());
+            let base_w = struct_widths.get(bare).copied()? as i64;
+            let tail = tail.trim();
+            if tail.is_empty() {
+                return Some(base_w);
+            }
+            if let Some(sub) = tail.strip_prefix('-') {
+                return sub.trim().parse::<i64>().ok().map(|k| base_w - k);
+            }
+            if let Some(add) = tail.strip_prefix('+') {
+                return add.trim().parse::<i64>().ok().map(|k| base_w + k);
+            }
+        }
+    }
+    None
 }
 
 fn parse_sv_property_type_with_structs(
     raw_ty: &str,
     enum_widths: &HashMap<String, u32>,
     struct_names: &HashSet<String>,
+    struct_widths: &HashMap<String, u32>,
 ) -> IrType {
     // `sv-semantic` formats unpacked arrays with a `$` separator before unpacked dimensions
-    // (e.g. `int$[]`, `bit[7:0]$[$]`, `int$[string]`). Strip the unpacked suffix here so the
-    // element type parses cleanly before `wrap_sv_aggregate_dim` wraps it.
-    let t = raw_ty.split('$').next().unwrap_or(raw_ty).trim();
-    if let Some(&ew) = enum_widths.get(t) {
-        return IrType::enum_ty(t, ew);
+    // (e.g. `int$[]`, `bit[7:0]$[$]`, `int$[string]`). Strip only `$[` suffixes so `$bits(T)`
+    // in packed vector ranges is preserved intact.
+    let t = raw_ty.split("$[").next().unwrap_or(raw_ty).trim();
+    let bare_t = t.rsplit("::").next().unwrap_or(t).trim();
+    if let Some(&ew) = enum_widths.get(t).or_else(|| enum_widths.get(bare_t)) {
+        return IrType::enum_ty(bare_t, ew);
     }
-    if struct_names.contains(t) {
+    if struct_names.contains(t) || struct_names.contains(bare_t) {
         return IrType {
-            kind: ScalarKind::StructRef(t.to_string()),
-            width: 0,
+            kind: ScalarKind::StructRef(bare_t.to_string()),
+            width: struct_widths.get(bare_t).copied().unwrap_or(0),
             signed: false,
             is_four_state: false,
         };
@@ -1886,14 +2459,11 @@ fn parse_sv_property_type_with_structs(
         _ => (32, false, false),
     };
 
-    let width = if let (Some(lb), Some(rb)) = (t.find('['), t.find(']')) {
+    let width = if let (Some(lb), Some(rb)) = (t.find('['), t.rfind(']')) {
         let range = &t[lb + 1..rb];
         if let Some((msb_s, lsb_s)) = range.split_once(':') {
-            let msb = msb_s
-                .trim()
-                .parse::<i64>()
-                .unwrap_or((default_w - 1) as i64);
-            let lsb = lsb_s.trim().parse::<i64>().unwrap_or(0);
+            let msb = eval_bits_range_bound(msb_s, struct_widths).unwrap_or((default_w - 1) as i64);
+            let lsb = eval_bits_range_bound(lsb_s, struct_widths).unwrap_or(0);
             ((msb - lsb).unsigned_abs() as u32) + 1
         } else {
             default_w
@@ -2082,7 +2652,7 @@ fn wrap_sv_aggregate_dim(
         let key_ty = if inner == "*" {
             IrType::bitvec(32, true)
         } else {
-            parse_sv_property_type_with_structs(inner, enum_widths, struct_names)
+            parse_sv_property_type_with_structs(inner, enum_widths, struct_names, &HashMap::new())
         };
         IrType {
             kind: ScalarKind::AssocArray {

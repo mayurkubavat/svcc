@@ -106,11 +106,16 @@ fn emit_sc_with_typed_rtl_policy(
         return emitter.emit(&module);
     }
     let pure_rtl = module.classes.is_empty()
+        && module.interfaces.is_empty()
+        && module.package_funcs.is_empty()
         && module.standalone_covergroups.is_empty()
         && module.properties.is_empty()
         && module.clockings.is_empty();
     if pure_rtl {
         return sv_rtl_to_sc_with_policy(filename, sv_source, &[], policy).map(|(code, _)| code);
+    }
+    if !module.interfaces.is_empty() {
+        return emitter.emit(&module);
     }
     let design =
         svcc_front_sv::hdl_lower::lower_hdl_design_with_policy(filename, sv_source, &[], policy)?;

@@ -101,6 +101,16 @@ impl CppAstExtractor for StructuralCppExtractor {
             .map(|e| (e.name.clone(), e.width))
             .collect();
 
+        let mut iface_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for line in source.lines() {
+            if let Some(rest) = line.trim().strip_prefix("// svcc:interface ") {
+                let nm = rest.split_whitespace().next().unwrap_or("").trim();
+                if !nm.is_empty() {
+                    iface_names.insert(nm.to_string());
+                }
+            }
+        }
+
         let mut standalone_cgs = Vec::new();
         let mut cg_owners: Vec<(Option<String>, CovergroupDecl)> = Vec::new();
 
@@ -109,6 +119,7 @@ impl CppAstExtractor for StructuralCppExtractor {
             if name.starts_with("svcc_clocking_")
                 || name.starts_with("svcc_sva_")
                 || name.starts_with("svcc_randc_")
+                || iface_names.contains(&name)
             {
                 continue;
             }

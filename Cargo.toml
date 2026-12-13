@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.82"
 license = "Apache-2.0"
@@ -23,20 +23,20 @@ keywords = ["systemverilog", "systemc", "rtl", "eda", "verification"]
 categories = ["development-tools", "compilers", "simulation"]
 
 [workspace.dependencies]
-# Pinned IEEE 1800-2023 SystemVerilog front-end & UVM design model (svlang 0.10.0 from crates.io)
-svlang = "0.10.0"
-svlang-model = "0.10.0"
-svlang-lint = "0.10.0"
+# Pinned IEEE 1800-2023 SystemVerilog front-end & UVM design model (svlang 0.10.1 from crates.io)
+svlang = "0.10.1"
+svlang-model = "0.10.1"
+svlang-lint = "0.10.1"
 
 # Internal workspace crates
-svcc-ir = { path = "crates/svcc-ir", version = "0.3.0" }
-svcc-svlang = { path = "crates/svcc-svlang", version = "0.3.0", default-features = false }
-svcc-front-sv = { path = "crates/svcc-front-sv", version = "0.3.0", default-features = false }
-svcc-front-sc = { path = "crates/svcc-front-sc", version = "0.3.0" }
-svcc-passes = { path = "crates/svcc-passes", version = "0.3.0" }
-svcc-equiv = { path = "crates/svcc-equiv", version = "0.3.0" }
-svcc-emit-sc = { path = "crates/svcc-emit-sc", version = "0.3.0" }
-svcc-emit-sv = { path = "crates/svcc-emit-sv", version = "0.3.0" }
+svcc-ir = { path = "crates/svcc-ir", version = "0.3.1" }
+svcc-svlang = { path = "crates/svcc-svlang", version = "0.3.1", default-features = false }
+svcc-front-sv = { path = "crates/svcc-front-sv", version = "0.3.1", default-features = false }
+svcc-front-sc = { path = "crates/svcc-front-sc", version = "0.3.1" }
+svcc-passes = { path = "crates/svcc-passes", version = "0.3.1" }
+svcc-equiv = { path = "crates/svcc-equiv", version = "0.3.1" }
+svcc-emit-sc = { path = "crates/svcc-emit-sc", version = "0.3.1" }
+svcc-emit-sv = { path = "crates/svcc-emit-sv", version = "0.3.1" }
 
 # Serialization for IR snapshots, telemetry, and benchmark logs
 serde = { version = "1.0", features = ["derive"] }

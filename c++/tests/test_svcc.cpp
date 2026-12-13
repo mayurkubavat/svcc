@@ -513,6 +513,255 @@ endmodule
   }
 }
 
+void TestEmitSystemCSequentialAndConcat() {
+  const std::string sv_src = R"(
+module seq_concat (
+  input  logic       clk,
+  input  logic       rst_n,
+  input  logic [3:0] hi,
+  input  logic [2:0] lo,
+  input  logic       flag,
+  output logic [7:0] q
+);
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n)
+      q <= 8'd0;
+    else
+      q <= {hi, lo, flag};
+  end
+endmodule
+)";
+  auto nl_sv = LowerSv(sv_src);
+  SVCC_CHECK(nl_sv.has_value());
+  if (!nl_sv.has_value())
+    return;
+
+  auto sc_src = svcc::sc::EmitSystemC(*nl_sv);
+  SVCC_CHECK(sc_src.has_value());
+  if (!sc_src.has_value())
+    return;
+
+  // Helper definition for `svcc_concat` must be present when `kConcat` is used.
+  SVCC_CHECK(sc_src->find("svcc_concat(") != std::string::npos);
+  SVCC_CHECK(sc_src->find("struct svcc_width") != std::string::npos);
+  // `eval_seq` must declare its own SSA values rather than referencing `eval_comb` locals.
+  const size_t seq_pos = sc_src->find("void eval_seq()");
+  const size_t ctor_pos = sc_src->find("SC_CTOR(seq_concat)");
+  SVCC_CHECK(seq_pos != std::string::npos && ctor_pos != std::string::npos && seq_pos < ctor_pos);
+  if (seq_pos != std::string::npos && ctor_pos != std::string::npos && seq_pos < ctor_pos) {
+    const std::string_view seq_body(sc_src->data() + seq_pos, ctor_pos - seq_pos);
+    SVCC_CHECK(seq_body.find("const ") != std::string_view::npos);
+    SVCC_CHECK(seq_body.find("svcc_concat(") != std::string_view::npos);
+    const std::string_view ctor_body(sc_src->data() + ctor_pos, sc_src->size() - ctor_pos);
+    SVCC_CHECK(ctor_body.find("dont_initialize();") != std::string_view::npos);
+    SVCC_CHECK(ctor_body.find("sensitive << clk.pos();") != std::string_view::npos);
+    SVCC_CHECK(ctor_body.find("sensitive << rst_n.neg();") != std::string_view::npos);
+  }
+
+  // Round-trip parse and Z3 equivalence proof must still succeed.
+  auto nl_sc = svcc::sc::ParseSystemCModule(*sc_src);
+  SVCC_CHECK(nl_sc.has_value());
+  if (nl_sc.has_value()) {
+    auto proof =
+        svcc::equiv::ProveNetlistEquiv(*nl_sv, *nl_sc, {.bmc_depth = 4, .check_induction = true});
+    SVCC_CHECK(proof.has_value());
+    if (proof.has_value()) {
+      SVCC_CHECK(proof->status == svcc::equiv::EquivStatus::kEquivalentUnsat);
+      SVCC_CHECK(proof->proved_inductive);
+    }
+  }
+
+  // Multi-clock + active-high/active-low async resets must register every distinct edge.
+  {
+    const std::string dual_clk_sv = R"(
+module dual_clk (
+  input  logic       clk_a,
+  input  logic       clk_b,
+  input  logic       rst_hi,
+  input  logic       rst_lo_n,
+  input  logic [3:0] d,
+  output logic [3:0] qa,
+  output logic [3:0] qb
+);
+  always_ff @(posedge clk_a or posedge rst_hi) begin
+    if (rst_hi) qa <= 4'd0;
+    else        qa <= d;
+  end
+  always_ff @(negedge clk_b or negedge rst_lo_n) begin
+    if (!rst_lo_n) qb <= 4'd0;
+    else           qb <= d;
+  end
+endmodule
+)";
+    auto nl_dual = LowerSv(dual_clk_sv);
+    SVCC_CHECK(nl_dual.has_value());
+    if (nl_dual.has_value()) {
+      auto sc_dual = svcc::sc::EmitSystemC(*nl_dual);
+      SVCC_CHECK(sc_dual.has_value());
+      if (sc_dual.has_value()) {
+        SVCC_CHECK(sc_dual->find("dont_initialize();") != std::string::npos);
+        SVCC_CHECK(sc_dual->find("sensitive << clk_a.pos();") != std::string::npos);
+        SVCC_CHECK(sc_dual->find("sensitive << clk_b.neg();") != std::string::npos);
+        SVCC_CHECK(sc_dual->find("sensitive << rst_hi.pos();") != std::string::npos);
+        SVCC_CHECK(sc_dual->find("sensitive << rst_lo_n.neg();") != std::string::npos);
+        SVCC_CHECK(sc_dual->find("struct svcc_width") == std::string::npos);
+      }
+    }
+  }
+}
+
+void TestZ3EquivWideShiftSignedEqAndAnyConst() {
+  using sv::ir_rtl::Netlist;
+  using sv::ir_rtl::NetOp;
+  using sv::ir_rtl::StateId;
+  using sv::ir_rtl::TopPort;
+  using sv::ir_rtl::ValueId;
+  using sv::ir_rtl::ValueKind;
+  using sv::ir_rtl::ValueNode;
+
+  // 1. Wide shift truncation guard (bw = 8 > w = 4):
+  //    x << amt (8-bit amt) must NOT equal x << amt[3:0], and MUST equal
+  //    (amt > 3) ? 0 : (x << amt[3:0]); likewise kAShr sign-fills when amt > 3.
+  {
+    auto mk_shift = [](NetOp op, bool x_signed, bool trunc_amt) {
+      Netlist nl;
+      nl.top_name = "sh";
+      const ValueId x = nl.AddInput("x", 4, x_signed, true);
+      const ValueId amt = nl.AddInput("amt", 8, false, true);
+      const ValueId eff_amt = trunc_amt ? nl.AddSlice(amt, 3, 0) : amt;
+      const ValueId y = nl.AddOp(op, 4, x_signed, {x, eff_amt});
+      nl.ports.push_back(
+          TopPort{.name = "x", .dir = sv::syntax::PortDir::kInput, .width = 4, .is_signed = x_signed, .value = x});
+      nl.ports.push_back(
+          TopPort{.name = "amt", .dir = sv::syntax::PortDir::kInput, .width = 8, .is_signed = false, .value = amt});
+      nl.ports.push_back(
+          TopPort{.name = "y", .dir = sv::syntax::PortDir::kOutput, .width = 4, .is_signed = x_signed, .value = y});
+      return nl;
+    };
+
+    auto mk_guarded_shift = [](NetOp op, bool x_signed) {
+      Netlist nl;
+      nl.top_name = "sh";
+      const ValueId x = nl.AddInput("x", 4, x_signed, true);
+      const ValueId amt = nl.AddInput("amt", 8, false, true);
+      const ValueId c3_8 = nl.AddConstU64(8, 3, false);
+      const ValueId ovf = nl.AddOp(NetOp::kUGt, 1, false, {amt, c3_8});
+      const ValueId sh_lo = nl.AddSlice(amt, 3, 0);
+      const ValueId shifted = nl.AddOp(op, 4, x_signed, {x, sh_lo});
+      const ValueId ovf_val =
+          (op == NetOp::kAShr)
+              ? nl.AddOp(NetOp::kAShr, 4, true, {x, nl.AddConstU64(4, 3, false)})
+              : nl.AddConstU64(4, 0, x_signed);
+      const ValueId y = nl.AddMux(ovf, ovf_val, shifted);
+      nl.ports.push_back(
+          TopPort{.name = "x", .dir = sv::syntax::PortDir::kInput, .width = 4, .is_signed = x_signed, .value = x});
+      nl.ports.push_back(
+          TopPort{.name = "amt", .dir = sv::syntax::PortDir::kInput, .width = 8, .is_signed = false, .value = amt});
+      nl.ports.push_back(
+          TopPort{.name = "y", .dir = sv::syntax::PortDir::kOutput, .width = 4, .is_signed = x_signed, .value = y});
+      return nl;
+    };
+
+    for (const auto& [op, sgn] : std::array<std::pair<NetOp, bool>, 3>{
+             {{NetOp::kShl, false}, {NetOp::kLShr, false}, {NetOp::kAShr, true}}}) {
+      const Netlist wide = mk_shift(op, sgn, false);
+      const Netlist trunc = mk_shift(op, sgn, true);
+      const Netlist ref = mk_guarded_shift(op, sgn);
+
+      auto diff = svcc::equiv::ProveNetlistEquiv(wide, trunc);
+      SVCC_CHECK(diff.has_value());
+      if (diff.has_value()) {
+        SVCC_CHECK(diff->status == svcc::equiv::EquivStatus::kCounterexampleSat);
+      }
+      auto eq = svcc::equiv::ProveNetlistEquiv(wide, ref);
+      SVCC_CHECK(eq.has_value());
+      if (eq.has_value()) {
+        SVCC_CHECK(eq->status == svcc::equiv::EquivStatus::kEquivalentUnsat);
+      }
+    }
+  }
+
+  // 2. Signed equality (`kEq`/`kNeq`) sign-extends narrower operand when both operands are signed.
+  {
+    auto mk_eq_netlist = [](bool both_signed, NetOp cmp_op) {
+      Netlist nl;
+      nl.top_name = "eq_test";
+      const ValueId a = nl.AddConstU64(4, 0xFULL, true);          // 4'sb1111 == -1
+      const ValueId b = nl.AddConstU64(8, 0xFFULL, both_signed);  // 8'sb1111_1111 (-1) or 8'd255
+      const ValueId y = nl.AddOp(cmp_op, 1, false, {a, b});
+      nl.ports.push_back(
+          TopPort{.name = "y", .dir = sv::syntax::PortDir::kOutput, .width = 1, .is_signed = false, .value = y});
+      return nl;
+    };
+    auto mk_const1 = [](uint64_t bit) {
+      Netlist nl;
+      nl.top_name = "eq_test";
+      const ValueId y = nl.AddConstU64(1, bit, false);
+      nl.ports.push_back(
+          TopPort{.name = "y", .dir = sv::syntax::PortDir::kOutput, .width = 1, .is_signed = false, .value = y});
+      return nl;
+    };
+
+    // Both signed: 4'sb1111 == 8'sb1111_1111 -> 1; != -> 0.
+    auto r1 = svcc::equiv::ProveNetlistEquiv(mk_eq_netlist(true, NetOp::kEq), mk_const1(1));
+    SVCC_CHECK(r1.has_value() && r1->status == svcc::equiv::EquivStatus::kEquivalentUnsat);
+    auto r2 = svcc::equiv::ProveNetlistEquiv(mk_eq_netlist(true, NetOp::kNeq), mk_const1(0));
+    SVCC_CHECK(r2.has_value() && r2->status == svcc::equiv::EquivStatus::kEquivalentUnsat);
+    // Mixed signed/unsigned: 4'sb1111 == 8'u255 -> zero-extended 15 == 255 -> 0.
+    auto r3 = svcc::equiv::ProveNetlistEquiv(mk_eq_netlist(false, NetOp::kEq), mk_const1(0));
+    SVCC_CHECK(r3.has_value() && r3->status == svcc::equiv::EquivStatus::kEquivalentUnsat);
+  }
+
+  // 3. `kAnyConst` is time-invariant across cycles, whereas `kAnySeq` may vary per cycle.
+  {
+    auto mk_any_probe = [](ValueKind kind) {
+      Netlist nl;
+      nl.top_name = "any_probe";
+      const ValueId c = ValueId{static_cast<uint32_t>(nl.values.size())};
+      nl.values.push_back(ValueNode{
+          .kind = kind,
+          .width = 8,
+          .is_signed = false,
+          .four_state = false,
+          .name = "any_c",
+      });
+      const StateId q_st = nl.AddState("q", 8, false, false);
+      const StateId seen_st = nl.AddState("seen", 1, false, false);
+      nl.states[q_st.Index()].next = c;
+      nl.states[seen_st.Index()].next = nl.AddConstU64(1, 1, false);
+      const ValueId q_val = nl.states[q_st.Index()].value_id;
+      const ValueId seen_val = nl.states[seen_st.Index()].value_id;
+      const ValueId eq = nl.AddOp(NetOp::kEq, 1, false, {q_val, c});
+      const ValueId one = nl.AddConstU64(1, 1, false);
+      const ValueId y = nl.AddMux(seen_val, eq, one);
+      nl.ports.push_back(
+          TopPort{.name = "y", .dir = sv::syntax::PortDir::kOutput, .width = 1, .is_signed = false, .value = y});
+      return nl;
+    };
+    Netlist always_one;
+    always_one.top_name = "any_probe";
+    const ValueId one = always_one.AddConstU64(1, 1, false);
+    always_one.ports.push_back(
+        TopPort{.name = "y", .dir = sv::syntax::PortDir::kOutput, .width = 1, .is_signed = false, .value = one});
+
+    auto res_const = svcc::equiv::ProveNetlistEquiv(
+        mk_any_probe(ValueKind::kAnyConst), always_one,
+        {.bmc_depth = 4, .check_induction = false});
+    SVCC_CHECK(res_const.has_value());
+    if (res_const.has_value()) {
+      SVCC_CHECK(res_const->status == svcc::equiv::EquivStatus::kEquivalentUnsat);
+    }
+
+    auto res_seq = svcc::equiv::ProveNetlistEquiv(
+        mk_any_probe(ValueKind::kAnySeq), always_one,
+        {.bmc_depth = 4, .check_induction = false});
+    SVCC_CHECK(res_seq.has_value());
+    if (res_seq.has_value()) {
+      SVCC_CHECK(res_seq->status == svcc::equiv::EquivStatus::kCounterexampleSat);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -522,6 +771,8 @@ int main() {
   TestUvmCraveFc4scEmission();
   TestFilelistArgsMacroCallSiteAndZ3Equiv();
   TestVcsCompatOperatorsAndMacroDiagAttribution();
+  TestEmitSystemCSequentialAndConcat();
+  TestZ3EquivWideShiftSignedEqAndAnyConst();
   if (g_failures != 0) {
     std::fprintf(stderr, "svcc_cpp_test: %d failure(s)\n", g_failures);
     return 1;

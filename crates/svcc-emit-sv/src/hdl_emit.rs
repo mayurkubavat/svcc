@@ -795,7 +795,8 @@ impl<'a> Em<'a> {
     fn index(&mut self, e: &Expr, d: u32) -> (String, Option<String>) {
         let it = e.ty();
         if let Some(c) = e.as_u64() {
-            if c < d as u64 {
+            let neg = it.s && it.w > 0 && it.w <= 64 && ((c >> (it.w - 1)) & 1) != 0;
+            if !neg && c < d as u64 {
                 return (format!("{c}"), None);
             }
             return ("0".to_string(), Some("1'h0".to_string()));
@@ -807,11 +808,19 @@ impl<'a> Em<'a> {
         } else {
             format!("{iw}'({v})")
         };
-        // Compared as raw bits: a negative signed index is a large unsigned one.
-        let cw = it.w.max(ubits(d as u64));
-        let guard = if (1u128 << it.w.min(100)) <= d as u128 {
+        let guard = if !it.s && (1u128 << it.w.min(100)) <= d as u128 {
             None
+        } else if it.s {
+            // Sign-extend to a width that holds both all values of `e` and `[0, d]` as signed.
+            let cw = it.w.max(ubits(d as u64) + 1);
+            let lhs = resize(&v, it, cw);
+            Some(format!(
+                "{{{{$signed({lhs}) >= $signed({})}} & {{$signed({lhs}) < $signed({})}}}}",
+                lit(0, cw),
+                lit(d as u64, cw)
+            ))
         } else {
+            let cw = it.w.max(ubits(d as u64));
             let lhs = if cw == it.w { v } else { format!("{cw}'({v})") };
             Some(format!("{{{lhs} < {}}}", lit(d as u64, cw)))
         };
@@ -1393,4 +1402,185 @@ fn contains_return(ss: &[Stmt]) -> bool {
         Stmt::Block { body, .. } => contains_return(body),
         Stmt::Assign { .. } => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use svcc_ir::hdl::{Port, Signal};
+
+    #[test]
+    fn emit_sv_signed_array_index_guards_negative() {
+        let design = Design {
+            modules: vec![Module {
+                name: "signed_idx".into(),
+                definition: "signed_idx".into(),
+                params: Vec::new(),
+                ports: vec![
+                    Port {
+                        name: "sidx".into(),
+                        dir: Dir::In,
+                        ty: Ty::new(3, true),
+                        scalar: false,
+                        dims: Vec::new(),
+                    },
+                    Port {
+                        name: "uidx".into(),
+                        dir: Dir::In,
+                        ty: Ty::unsigned(3),
+                        scalar: false,
+                        dims: Vec::new(),
+                    },
+                    Port {
+                        name: "d_in".into(),
+                        dir: Dir::In,
+                        ty: Ty::unsigned(8),
+                        scalar: false,
+                        dims: Vec::new(),
+                    },
+                    Port {
+                        name: "y_s".into(),
+                        dir: Dir::Out,
+                        ty: Ty::unsigned(8),
+                        scalar: false,
+                        dims: Vec::new(),
+                    },
+                    Port {
+                        name: "y_u".into(),
+                        dir: Dir::Out,
+                        ty: Ty::unsigned(8),
+                        scalar: false,
+                        dims: Vec::new(),
+                    },
+                    Port {
+                        name: "y_neg_const".into(),
+                        dir: Dir::Out,
+                        ty: Ty::unsigned(8),
+                        scalar: false,
+                        dims: Vec::new(),
+                    },
+                ],
+                signals: vec![Signal {
+                    name: "mem".into(),
+                    ty: Ty::unsigned(8),
+                    scalar: false,
+                    dims: vec![8],
+                    init: None,
+                }],
+                functions: Vec::new(),
+                processes: vec![Process {
+                    name: "comb_0".into(),
+                    kind: ProcKind::Comb,
+                    locals: Vec::new(),
+                    body: vec![
+                        Stmt::Assign {
+                            lhs: Lval {
+                                base: LvBase::Elem {
+                                    name: "mem".into(),
+                                    idx: vec![Expr::Sig {
+                                        name: "sidx".into(),
+                                        ty: Ty::new(3, true),
+                                    }],
+                                    ty: Ty::unsigned(8),
+                                },
+                                sel: None,
+                            },
+                            rhs: Expr::Sig {
+                                name: "d_in".into(),
+                                ty: Ty::unsigned(8),
+                            },
+                            nonblocking: false,
+                        },
+                        Stmt::Assign {
+                            lhs: Lval {
+                                base: LvBase::Sig {
+                                    name: "y_s".into(),
+                                    ty: Ty::unsigned(8),
+                                },
+                                sel: None,
+                            },
+                            rhs: Expr::Elem {
+                                name: "mem".into(),
+                                idx: vec![Expr::Sig {
+                                    name: "sidx".into(),
+                                    ty: Ty::new(3, true),
+                                }],
+                                ty: Ty::unsigned(8),
+                            },
+                            nonblocking: false,
+                        },
+                        Stmt::Assign {
+                            lhs: Lval {
+                                base: LvBase::Sig {
+                                    name: "y_u".into(),
+                                    ty: Ty::unsigned(8),
+                                },
+                                sel: None,
+                            },
+                            rhs: Expr::Elem {
+                                name: "mem".into(),
+                                idx: vec![Expr::Sig {
+                                    name: "uidx".into(),
+                                    ty: Ty::unsigned(3),
+                                }],
+                                ty: Ty::unsigned(8),
+                            },
+                            nonblocking: false,
+                        },
+                        Stmt::Assign {
+                            lhs: Lval {
+                                base: LvBase::Sig {
+                                    name: "y_neg_const".into(),
+                                    ty: Ty::unsigned(8),
+                                },
+                                sel: None,
+                            },
+                            rhs: Expr::Elem {
+                                name: "mem".into(),
+                                idx: vec![Expr::Const {
+                                    ty: Ty::new(4, true),
+                                    words: vec![0xF],
+                                }],
+                                ty: Ty::unsigned(8),
+                            },
+                            nonblocking: false,
+                        },
+                    ],
+                    merged_from: 1,
+                    line: 0,
+                    column: 0,
+                    macro_expansion: None,
+                }],
+                instances: Vec::new(),
+                file: String::new(),
+                line: 0,
+                column: 0,
+                macro_expansion: None,
+            }],
+            tops: vec!["signed_idx".into()],
+            notes: Vec::new(),
+        };
+
+        let sv = emit_hdl_design_sv(&design, "p_").expect("emit_hdl_design_sv");
+        let expected_guard =
+            "{{$signed({5'($signed(sidx))}) >= $signed(5'h00)} & {$signed({5'($signed(sidx))}) < $signed(5'h08)}}";
+        assert!(
+            sv.contains(&format!("if ({expected_guard}) begin")),
+            "signed 3-bit write into 8-element array must guard negative values:\n{sv}"
+        );
+        assert!(
+            sv.contains(&format!(
+                "y_s = {{({expected_guard}) ? mem[sidx] : 8'h00}};"
+            )),
+            "signed 3-bit read from 8-element array must guard negative values:\n{sv}"
+        );
+        assert!(
+            sv.contains("y_u = mem[uidx];"),
+            "unsigned 3-bit index into 8-element array should omit redundant guard:\n{sv}"
+        );
+        assert!(
+            sv.contains("y_neg_const = {(1'h0) ? mem[0] : 8'h00};"),
+            "negative signed constant index must be guarded out-of-bounds:\n{sv}"
+        );
+    }
 }

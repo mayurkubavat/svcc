@@ -274,8 +274,36 @@ class ScParser {
     std::vector<PortDeclSc> ports;
     std::unordered_map<std::string, StateId> state_by_var;
     std::unordered_map<std::string, ValueId> val_by_var;
+    std::unordered_map<std::string, ValueId> seq_val_by_var;
     std::unordered_map<std::string, ValueId> output_binding;
     std::optional<ClockSpec> default_clk;
+
+    auto parse_const_ssa =
+        [&](std::string_view stmt,
+            std::unordered_map<std::string, ValueId>& env) -> Result<bool> {
+      if (!stmt.starts_with("const ")) {
+        return false;
+      }
+      const size_t eq = stmt.find('=');
+      const size_t semi = stmt.rfind(';');
+      if (eq == std::string_view::npos || semi == std::string_view::npos || semi <= eq) {
+        return true;
+      }
+      const std::string_view lhs_part = Trim(stmt.substr(6, eq - 6));
+      const size_t sp = lhs_part.rfind(' ');
+      if (sp == std::string_view::npos) {
+        return true;
+      }
+      const auto ty = ParseScType(lhs_part.substr(0, sp));
+      const std::string var_name(Trim(lhs_part.substr(sp + 1)));
+      const std::string_view rhs_str = Trim(stmt.substr(eq + 1, semi - eq - 1));
+      if (!ty.has_value()) {
+        return true;
+      }
+      SV_ASSIGN_OR_RETURN(ValueId vid, ParseSsaRhs(rhs_str, *ty, env));
+      env[var_name] = vid;
+      return true;
+    };
 
     for (std::string_view raw_line : lines) {
       // Strip single-line comments.
@@ -300,6 +328,7 @@ class ScParser {
       }
       if (line.find("void eval_seq()") != std::string_view::npos) {
         sec = Section::kSeq;
+        seq_val_by_var = val_by_var;
         continue;
       }
       if (line == "}" || line == "};") {
@@ -396,30 +425,17 @@ class ScParser {
           continue;
         }
         // SSA value definition: `const <sc_type> v<id> = <rhs>;`
-        if (line.starts_with("const ")) {
-          const size_t eq = line.find('=');
-          const size_t semi = line.rfind(';');
-          if (eq == std::string_view::npos || semi == std::string_view::npos || semi <= eq) {
-            continue;
-          }
-          const std::string_view lhs_part = Trim(line.substr(6, eq - 6));
-          const size_t sp = lhs_part.rfind(' ');
-          if (sp == std::string_view::npos) {
-            continue;
-          }
-          const auto ty = ParseScType(lhs_part.substr(0, sp));
-          const std::string var_name(Trim(lhs_part.substr(sp + 1)));
-          const std::string_view rhs_str = Trim(line.substr(eq + 1, semi - eq - 1));
-          if (!ty.has_value()) {
-            continue;
-          }
-          SV_ASSIGN_OR_RETURN(ValueId vid, ParseSsaRhs(rhs_str, *ty, val_by_var));
-          val_by_var[var_name] = vid;
-        }
+        SV_ASSIGN_OR_RETURN(bool parsed_ssa, parse_const_ssa(line, val_by_var));
+        (void)parsed_ssa;
         continue;
       }
 
       if (sec == Section::kSeq) {
+        // SSA value definition in `eval_seq()`: `const <sc_type> v<id> = <rhs>;`
+        SV_ASSIGN_OR_RETURN(bool parsed_ssa, parse_const_ssa(line, seq_val_by_var));
+        if (parsed_ssa) {
+          continue;
+        }
         // State next update: `if (<rst>) <svar>.write(<rval>); else <svar>.write(<nval>);`
         // or unconditional `<svar>.write(<nval>);`.
         if (line.starts_with("if (")) {
@@ -450,11 +466,12 @@ class ScParser {
               if (auto sit = state_by_var.find(tw->first); sit != state_by_var.end()) {
                 State& st = nl_.states[sit->second.Index()];
                 st.clock = default_clk;
-                if (auto nit = val_by_var.find(ew->second); nit != val_by_var.end()) {
+                if (auto nit = seq_val_by_var.find(ew->second); nit != seq_val_by_var.end()) {
                   st.next = nl_.Resize(nit->second, st.width, st.is_signed);
                 }
-                if (auto rsig = val_by_var.find(std::string(rst_cond)); rsig != val_by_var.end()) {
-                  if (auto rval = val_by_var.find(tw->second); rval != val_by_var.end()) {
+                if (auto rsig = seq_val_by_var.find(std::string(rst_cond));
+                    rsig != seq_val_by_var.end()) {
+                  if (auto rval = seq_val_by_var.find(tw->second); rval != seq_val_by_var.end()) {
                     st.async_reset = AsyncReset{
                         .signal = nl_.ToBool(rsig->second),
                         .active_high = active_high,
@@ -471,7 +488,7 @@ class ScParser {
           if (rp != std::string_view::npos) {
             const std::string nvar(Trim(line.substr(wpos + 7, rp - (wpos + 7))));
             if (auto sit = state_by_var.find(svar); sit != state_by_var.end()) {
-              if (auto nit = val_by_var.find(nvar); nit != val_by_var.end()) {
+              if (auto nit = seq_val_by_var.find(nvar); nit != seq_val_by_var.end()) {
                 State& st = nl_.states[sit->second.Index()];
                 st.clock = default_clk;
                 st.next = nl_.Resize(nit->second, st.width, st.is_signed);
@@ -725,7 +742,61 @@ Result<std::string> EmitSystemC(const Netlist& nl, const EmitSystemCOptions& opt
   out +=
       "template <typename T> static inline bool svcc_redxor(const T& v) { return v.xor_reduce(); "
       "}\n";
-  out += "template <typename T> static inline bool svcc_isunknown(const T&) { return false; }\n\n";
+  out += "template <typename T> static inline bool svcc_isunknown(const T&) { return false; }\n";
+  bool uses_concat = false;
+  for (const ValueNode& n : nl.values) {
+    if (n.kind == ValueKind::kOp && n.op == NetOp::kConcat) {
+      uses_concat = true;
+      break;
+    }
+  }
+  if (uses_concat) {
+    out += "template <typename T> struct svcc_width;\n";
+    out += "template <> struct svcc_width<bool> { static constexpr unsigned value = 1; };\n";
+    out +=
+        "template <int W> struct svcc_width<sc_uint<W>> { static constexpr unsigned value = "
+        "static_cast<unsigned>(W); };\n";
+    out +=
+        "template <int W> struct svcc_width<sc_int<W>> { static constexpr unsigned value = "
+        "static_cast<unsigned>(W); };\n";
+    out +=
+        "template <int W> struct svcc_width<sc_biguint<W>> { static constexpr unsigned value = "
+        "static_cast<unsigned>(W); };\n";
+    out +=
+        "template <int W> struct svcc_width<sc_bigint<W>> { static constexpr unsigned value = "
+        "static_cast<unsigned>(W); };\n";
+    out +=
+        "template <unsigned W, bool Small = (W <= 64)> struct svcc_uvec { using type = "
+        "sc_uint<static_cast<int>(W)>; };\n";
+    out +=
+        "template <unsigned W> struct svcc_uvec<W, false> { using type = "
+        "sc_biguint<static_cast<int>(W)>; };\n";
+    out +=
+        "template <typename A>\n"
+        "static inline typename svcc_uvec<svcc_width<A>::value>::type svcc_concat(const A& a) {\n"
+        "  return static_cast<typename svcc_uvec<svcc_width<A>::value>::type>(a);\n"
+        "}\n";
+    out +=
+        "template <typename A, typename B>\n"
+        "static inline typename svcc_uvec<svcc_width<A>::value + svcc_width<B>::value>::type\n"
+        "svcc_concat(const A& a, const B& b) {\n"
+        "  constexpr unsigned wa = svcc_width<A>::value;\n"
+        "  constexpr unsigned wb = svcc_width<B>::value;\n"
+        "  typename svcc_uvec<wa + wb>::type res = 0;\n"
+        "  res.range(static_cast<int>(wa + wb - 1), static_cast<int>(wb)) =\n"
+        "      static_cast<typename svcc_uvec<wa>::type>(a);\n"
+        "  res.range(static_cast<int>(wb - 1), 0) = static_cast<typename svcc_uvec<wb>::type>(b);\n"
+        "  return res;\n"
+        "}\n";
+    out +=
+        "template <typename A, typename B, typename... Rest>\n"
+        "static inline typename svcc_uvec<(svcc_width<A>::value + svcc_width<B>::value +\n"
+        "                                  (svcc_width<Rest>::value + ...))>::type\n"
+        "svcc_concat(const A& a, const B& b, const Rest&... rest) {\n"
+        "  return svcc_concat(a, svcc_concat(b, rest...));\n"
+        "}\n";
+  }
+  out.push_back('\n');
 
   const sv::syntax::SourceManager* src_mgr = options.emit_svcc_metadata ? options.sources : nullptr;
   const std::string mod_name = SanitizeIdent(nl.top_name);
@@ -749,9 +820,29 @@ Result<std::string> EmitSystemC(const Netlist& nl, const EmitSystemCOptions& opt
   }
   out.push_back('\n');
 
-  // Combinational evaluation method.
-  out += "  void eval_comb() {\n";
-  for (size_t vi = 0; vi < nl.values.size(); ++vi) {
+  auto compute_coi = [&](const std::vector<ValueId>& roots) {
+    std::vector<bool> needed(nl.values.size(), false);
+    std::vector<size_t> work;
+    auto mark = [&](ValueId vid) {
+      if (vid.IsValid() && vid.Index() < nl.values.size() && !needed[vid.Index()]) {
+        needed[vid.Index()] = true;
+        work.push_back(vid.Index());
+      }
+    };
+    for (ValueId r : roots) {
+      mark(r);
+    }
+    while (!work.empty()) {
+      const size_t idx = work.back();
+      work.pop_back();
+      for (ValueId arg : nl.values[idx].args) {
+        mark(arg);
+      }
+    }
+    return needed;
+  };
+
+  auto emit_value_node = [&](size_t vi) {
     const ValueNode& n = nl.values[vi];
     const std::string ty = ScTypeFor(n.width, n.is_signed);
     const std::string src_comment = FormatSvSourceComment(src_mgr, n.loc);
@@ -776,6 +867,21 @@ Result<std::string> EmitSystemC(const Netlist& nl, const EmitSystemCOptions& opt
         out += sv::Format("    const {} v{} = 0x0ULL;{}\n", ty, vi, src_comment);
         break;
     }
+  };
+
+  // Combinational evaluation method (output cone of influence).
+  std::vector<ValueId> comb_roots;
+  for (const TopPort& p : nl.ports) {
+    if (p.dir == sv::syntax::PortDir::kOutput) {
+      comb_roots.push_back(p.value);
+    }
+  }
+  const std::vector<bool> comb_needed = compute_coi(comb_roots);
+  out += "  void eval_comb() {\n";
+  for (size_t vi = 0; vi < nl.values.size(); ++vi) {
+    if (comb_needed[vi]) {
+      emit_value_node(vi);
+    }
   }
   for (const TopPort& p : nl.ports) {
     if (p.dir == sv::syntax::PortDir::kOutput) {
@@ -789,9 +895,24 @@ Result<std::string> EmitSystemC(const Netlist& nl, const EmitSystemCOptions& opt
   }
   out += "  }\n\n";
 
-  // Clocked sequential update method.
+  // Clocked sequential update method (self-contained sequential cone of influence).
   if (!nl.states.empty()) {
+    std::vector<ValueId> seq_roots;
+    seq_roots.reserve(nl.states.size() * 3u);
+    for (const State& st : nl.states) {
+      seq_roots.push_back(st.next);
+      if (st.async_reset.has_value()) {
+        seq_roots.push_back(st.async_reset->signal);
+        seq_roots.push_back(st.async_reset->value);
+      }
+    }
+    const std::vector<bool> seq_needed = compute_coi(seq_roots);
     out += "  void eval_seq() {\n";
+    for (size_t vi = 0; vi < nl.values.size(); ++vi) {
+      if (seq_needed[vi]) {
+        emit_value_node(vi);
+      }
+    }
     for (size_t si = 0; si < nl.states.size(); ++si) {
       const State& st = nl.states[si];
       const sv::SourceLoc st_loc =
@@ -824,12 +945,49 @@ Result<std::string> EmitSystemC(const Netlist& nl, const EmitSystemCOptions& opt
   }
   if (!nl.states.empty()) {
     out += "    SC_METHOD(eval_seq);\n";
-    if (nl.states[0].clock.has_value()) {
-      const ValueId cval = nl.states[0].clock->signal;
-      if (cval.Index() < nl.values.size() && !nl.values[cval.Index()].name.empty()) {
-        out += sv::Format("    sensitive << {}.{}();\n", nl.values[cval.Index()].name,
-                          nl.states[0].clock->edge == Edge::kNegedge ? "neg" : "pos");
+    out += "    dont_initialize();\n";
+    auto resolve_sig_name = [&](ValueId vid) -> std::string {
+      for (int hop = 0; hop < 8 && vid.IsValid() && vid.Index() < nl.values.size(); ++hop) {
+        const ValueNode& vn = nl.values[vid.Index()];
+        if (vn.kind == ValueKind::kInput && !vn.name.empty()) {
+          return vn.name;
+        }
+        if (vn.kind == ValueKind::kState && vn.state_id.Index() < state_vars.size()) {
+          return state_vars[vn.state_id.Index()];
+        }
+        if (vn.kind == ValueKind::kOp && !vn.args.empty() &&
+            (vn.op == NetOp::kRedOr || vn.op == NetOp::kSlice || vn.op == NetOp::kZeroExt)) {
+          vid = vn.args[0];
+          continue;
+        }
+        break;
       }
+      return {};
+    };
+    std::vector<std::string> seq_edges;
+    auto add_edge = [&](ValueId sig_vid, bool is_neg) {
+      const std::string sig = resolve_sig_name(sig_vid);
+      if (sig.empty()) {
+        return;
+      }
+      const std::string expr = sv::Format("{}.{}()", sig, is_neg ? "neg" : "pos");
+      if (std::find(seq_edges.begin(), seq_edges.end(), expr) == seq_edges.end()) {
+        seq_edges.push_back(expr);
+      }
+    };
+    // Emit all distinct clock edges first, then all distinct async-reset edges.
+    for (const State& st : nl.states) {
+      if (st.clock.has_value()) {
+        add_edge(st.clock->signal, st.clock->edge == Edge::kNegedge);
+      }
+    }
+    for (const State& st : nl.states) {
+      if (st.async_reset.has_value()) {
+        add_edge(st.async_reset->signal, !st.async_reset->active_high);
+      }
+    }
+    for (const std::string& edge_expr : seq_edges) {
+      out += sv::Format("    sensitive << {};\n", edge_expr);
     }
   }
   out += "  }\n";

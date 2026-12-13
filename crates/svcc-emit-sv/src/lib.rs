@@ -658,6 +658,19 @@ fn emit_sv_sched_ops(out: &mut String, ops: &[SchedOp], indent: &str) {
                     let _ = writeln!(out, "{indent}return;");
                 }
             }
+            SchedOp::RepeatExpr { count_expr, body } => {
+                let _ = writeln!(out, "{indent}repeat ({count_expr}) begin");
+                emit_sv_sched_ops(out, body, &format!("{indent}  "));
+                let _ = writeln!(out, "{indent}end");
+            }
+            SchedOp::LocalDecl { ty, name, init } => {
+                let sv_ty = format_sv_type(ty);
+                if let Some(iv) = init {
+                    let _ = writeln!(out, "{indent}{sv_ty} {name} = {iv};");
+                } else {
+                    let _ = writeln!(out, "{indent}{sv_ty} {name};");
+                }
+            }
             SchedOp::Assign {
                 lhs,
                 rhs,
@@ -746,6 +759,7 @@ pub fn format_sv_type(ty: &IrType) -> String {
         ScalarKind::Real => "real".into(),
         ScalarKind::Enum(ename) => ename.clone(),
         ScalarKind::ClassRef(c) => c.clone(),
+        ScalarKind::VirtualInterface(iface) => format!("virtual {iface}"),
         ScalarKind::StructRef(s) => s.clone(),
         ScalarKind::DynamicArray(inner) => format!("{}[]", format_sv_type(inner)),
         ScalarKind::Queue(inner) => format!("{}[$]", format_sv_type(inner)),

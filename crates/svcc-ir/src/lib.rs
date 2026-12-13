@@ -143,6 +143,25 @@ pub struct DpiDecl {
     pub params: Vec<(String, String)>,
 }
 
+/// Package-level function/task declaration (`package P; function ... endfunction endpackage`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageFuncDecl {
+    pub pkg_name: String,
+    pub name: String,
+    pub return_type: String,
+    pub params: Vec<(String, String)>,
+    pub body_ops: Vec<SchedOp>,
+}
+
+/// SystemVerilog `interface` declaration (signals, packed struct fields, and BFM tasks/functions).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceDecl {
+    pub name: String,
+    pub ports: Vec<(String, IrType)>,
+    pub signals: Vec<StructFieldDecl>,
+    pub methods: Vec<MethodDecl>,
+}
+
 /// Fundamental verification data category.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScalarKind {
@@ -160,6 +179,8 @@ pub enum ScalarKind {
     Real,
     /// Handle or pointer to another UVM/OOP class.
     ClassRef(String),
+    /// Virtual interface handle (`virtual iface_name` <-> `iface_name*`).
+    VirtualInterface(String),
     /// User-defined struct by value (`struct S`).
     StructRef(String),
     /// Dynamic array (`T arr[]` <-> `std::vector<T>`).
@@ -763,6 +784,15 @@ pub enum SchedOp {
     Return {
         expr: Option<String>,
     },
+    RepeatExpr {
+        count_expr: String,
+        body: Vec<SchedOp>,
+    },
+    LocalDecl {
+        ty: IrType,
+        name: String,
+        init: Option<String>,
+    },
     Call {
         stmt: String,
     },
@@ -802,6 +832,10 @@ pub struct IrModule {
     pub structs: Vec<StructDecl>,
     #[serde(default)]
     pub dpi_decls: Vec<DpiDecl>,
+    #[serde(default)]
+    pub package_funcs: Vec<PackageFuncDecl>,
+    #[serde(default)]
+    pub interfaces: Vec<InterfaceDecl>,
     pub clockings: Vec<ClockingDecl>,
     pub classes: Vec<ClassDecl>,
     pub standalone_covergroups: Vec<CovergroupDecl>,

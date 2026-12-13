@@ -207,6 +207,7 @@ struct SigInfo {
     ty: Ty,
     scalar: bool,
     dims: Vec<u32>,
+    dim_bounds: Vec<(i128, i128)>,
     is_input: bool,
 }
 
@@ -642,15 +643,17 @@ impl<'a> Lowerer<'a> {
             let sym = self.design.symbol(sid);
             match &sym.kind {
                 SymbolKind::Port { dir, .. } => {
-                    let (elem_ty, dims): (&RtlType, Vec<u32>) = match &sym.ty {
-                        RtlType::UnpackedArray { elem, dims } => (
-                            elem,
-                            dims.iter()
-                                .map(|(l, r)| (l.abs_diff(*r) + 1) as u32)
-                                .collect(),
-                        ),
-                        other => (other, Vec::new()),
-                    };
+                    let (elem_ty, dims, dim_bounds): (&RtlType, Vec<u32>, Vec<(i128, i128)>) =
+                        match &sym.ty {
+                            RtlType::UnpackedArray { elem, dims } => (
+                                elem,
+                                dims.iter()
+                                    .map(|(l, r)| (l.abs_diff(*r) + 1) as u32)
+                                    .collect(),
+                                dims.clone(),
+                            ),
+                            other => (other, Vec::new(), Vec::new()),
+                        };
                     let Some(ty) = ity(elem_ty) else {
                         self.err(
                             sym.loc,
@@ -681,6 +684,7 @@ impl<'a> Lowerer<'a> {
                             ty,
                             scalar,
                             dims: dims.clone(),
+                            dim_bounds,
                             is_input: d == Dir::In,
                         },
                     );
@@ -693,7 +697,7 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 SymbolKind::Var | SymbolKind::Net { .. } => {
-                    let (ty, dims) = match &sym.ty {
+                    let (ty, dims, dim_bounds) = match &sym.ty {
                         RtlType::UnpackedArray { elem, dims } => {
                             let Some(ty) = ity(elem) else {
                                 self.err(
@@ -709,7 +713,7 @@ impl<'a> Lowerer<'a> {
                                 .iter()
                                 .map(|(l, r)| (l.abs_diff(*r) + 1) as u32)
                                 .collect();
-                            (ty, sizes)
+                            (ty, sizes, dims.clone())
                         }
                         RtlType::Event | RtlType::Interface { .. } => continue,
                         other => {
@@ -720,7 +724,7 @@ impl<'a> Lowerer<'a> {
                                 );
                                 continue;
                             };
-                            (ty, Vec::new())
+                            (ty, Vec::new(), Vec::new())
                         }
                     };
                     if let SymbolKind::Net { net_type } = &sym.kind {
@@ -750,6 +754,7 @@ impl<'a> Lowerer<'a> {
                             ty,
                             scalar,
                             dims: dims.clone(),
+                            dim_bounds,
                             is_input: false,
                         },
                     );
@@ -900,6 +905,7 @@ impl<'a> Lowerer<'a> {
                 ty,
                 scalar,
                 dims: Vec::new(),
+                dim_bounds: Vec::new(),
                 is_input: false,
             },
         );
@@ -2413,6 +2419,7 @@ impl<'a> Lowerer<'a> {
                         ty,
                         scalar,
                         dims: Vec::new(),
+                        dim_bounds: Vec::new(),
                         is_input: false,
                     },
                 );
@@ -3339,12 +3346,17 @@ impl<'a> Lowerer<'a> {
                     Some(d) => vec![d; n],
                     None => positional,
                 };
+                let descending = linfo
+                    .dim_bounds
+                    .first()
+                    .is_some_and(|&(left, right)| left > right);
                 for (k, &src) in sources.iter().enumerate() {
                     let Some(v) = self.conv(&a2, src, ctx) else {
                         return;
                     };
+                    let flat = if descending { n - 1 - k } else { k };
                     out.push(Stmt::Assign {
-                        lhs: elem(&lname, vec![Expr::konst(Ty::INT, k as u64)], linfo.ty),
+                        lhs: elem(&lname, vec![Expr::konst(Ty::INT, flat as u64)], linfo.ty),
                         rhs: coerce(v, linfo.ty),
                         nonblocking: nb,
                     });
@@ -3860,23 +3872,8 @@ impl<'a> Lowerer<'a> {
                         let mut lhs_e = coerce(l, ct);
                         let mut rhs_e = coerce(r, ct);
                         if matches!(op, B::WildEq | B::WildNeq) {
-                            if let Some(cv) = a.get(*rhs).cval.as_ref().filter(|c| !c.known()) {
-                                let cv = cv.cast(ct.w, cv.s);
-                                let care: Vec<u64> = ones_words(ct.w)
-                                    .iter()
-                                    .zip(unknown_words(&cv, ct.w))
-                                    .map(|(o, u)| o & !u)
-                                    .collect();
-                                let mask = Expr::Const {
-                                    ty: ct,
-                                    words: care,
-                                };
-                                lhs_e = bin(BinOp::BitAnd, lhs_e, mask, ct);
-                                rhs_e = Expr::Const {
-                                    ty: ct,
-                                    words: const_words(&cv, ct.w),
-                                };
-                            }
+                            (lhs_e, rhs_e) =
+                                apply_wild_care_mask(lhs_e, rhs_e, a.get(*rhs).cval.as_ref(), ct);
                         }
                         let cmp = bin(o, lhs_e, rhs_e, Ty::BIT);
                         coerce(if negate { lnot(cmp) } else { cmp }, ty)
@@ -3914,7 +3911,13 @@ impl<'a> Lowerer<'a> {
                         InsideItem::Single(i) => {
                             let v = self.conv(a, *i, ctx)?;
                             let ct = Ty::new(x.ty().w.max(v.ty().w), x.ty().s && v.ty().s);
-                            bin(BinOp::Eq, coerce(x.clone(), ct), coerce(v, ct), Ty::BIT)
+                            let (lhs_e, rhs_e) = apply_wild_care_mask(
+                                coerce(x.clone(), ct),
+                                coerce(v, ct),
+                                a.get(*i).cval.as_ref(),
+                                ct,
+                            );
+                            bin(BinOp::Eq, lhs_e, rhs_e, Ty::BIT)
                         }
                         InsideItem::Range(lo, hi) => {
                             let l = self.conv(a, *lo, ctx)?;
@@ -5321,6 +5324,7 @@ impl<'a> Lowerer<'a> {
                         ty: Ty::BIT,
                         scalar: true,
                         dims: Vec::new(),
+                        dim_bounds: Vec::new(),
                         is_input: false,
                     },
                 );
@@ -5743,6 +5747,29 @@ fn collect_foreach_dims(
     }
 }
 
+fn apply_wild_care_mask(lhs_e: Expr, rhs_e: Expr, rhs_cval: Option<&CVal>, ct: Ty) -> (Expr, Expr) {
+    if let Some(cv) = rhs_cval.filter(|c| !c.known()) {
+        let cv = cv.cast(ct.w, cv.s);
+        let care: Vec<u64> = ones_words(ct.w)
+            .iter()
+            .zip(unknown_words(&cv, ct.w))
+            .map(|(o, u)| o & !u)
+            .collect();
+        let mask = Expr::Const {
+            ty: ct,
+            words: care,
+        };
+        let masked_lhs = bin(BinOp::BitAnd, lhs_e, mask, ct);
+        let masked_rhs = Expr::Const {
+            ty: ct,
+            words: const_words(&cv, ct.w),
+        };
+        (masked_lhs, masked_rhs)
+    } else {
+        (lhs_e, rhs_e)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5816,5 +5843,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(err.message.contains("bad.f:2"), "{}", err.message);
         assert!(err.message.contains("NO_SUCH_SVCC_VAR"), "{}", err.message);
+    }
+
+    #[test]
+    fn front_sv_inside_wildcard_masks_dont_cares() {
+        let sv = r#"
+module m_inside(
+    input  logic [3:0] opcode,
+    output logic       hit
+);
+    assign hit = opcode inside { 4'b1??0 };
+endmodule
+"#;
+        let design = lower_hdl_design("m_inside.sv", sv, &[]).expect("lower_hdl_design");
+        let m = design.module("m_inside").expect("m_inside");
+        let p = &m.processes[0];
+        let Stmt::Assign { rhs, .. } = &p.body[0] else {
+            panic!("expected assign in process body: {:?}", p.body);
+        };
+        let Expr::Binary {
+            op: BinOp::Eq,
+            lhs,
+            rhs: eq_rhs,
+            ..
+        } = rhs
+        else {
+            panic!("expected Eq comparison for inside wildcard, got: {rhs:?}");
+        };
+        let Expr::Binary {
+            op: BinOp::BitAnd,
+            lhs: masked_op,
+            rhs: care_mask,
+            ..
+        } = lhs.as_ref()
+        else {
+            panic!("expected BitAnd care-mask on LHS, got: {lhs:?}");
+        };
+        assert!(
+            matches!(masked_op.as_ref(), Expr::Sig { name, .. } if name == "opcode"),
+            "unexpected masked operand: {masked_op:?}"
+        );
+        assert_eq!(care_mask.as_u64(), Some(0b1001));
+        assert_eq!(eq_rhs.as_u64(), Some(0b1000));
+    }
+
+    #[test]
+    fn front_sv_descending_unpacked_array_pattern_order() {
+        let sv = r#"
+module m_arr_pat(
+    input  logic [7:0] a,
+    input  logic [7:0] b,
+    input  logic [7:0] c,
+    input  logic [7:0] d,
+    output logic [7:0] o_desc_hi,
+    output logic [7:0] o_desc_lo,
+    output logic [7:0] o_asc_lo,
+    output logic [7:0] o_asc_hi
+);
+    logic [7:0] arr_desc [3:0];
+    logic [7:0] arr_asc  [0:3];
+    always_comb begin
+        arr_desc = '{a, b, c, d};
+        arr_asc  = '{a, b, c, d};
+        o_desc_hi = arr_desc[3];
+        o_desc_lo = arr_desc[0];
+        o_asc_lo  = arr_asc[0];
+        o_asc_hi  = arr_asc[3];
+    end
+endmodule
+"#;
+        let design = lower_hdl_design("m_arr_pat.sv", sv, &[]).expect("lower_hdl_design");
+        let m = design.module("m_arr_pat").expect("m_arr_pat");
+        let p = &m.processes[0];
+
+        let mut desc_writes = Vec::new();
+        let mut asc_writes = Vec::new();
+        for s in &p.body {
+            if let Stmt::Assign {
+                lhs:
+                    Lval {
+                        base: LvBase::Elem { name, idx, .. },
+                        sel: None,
+                    },
+                rhs: Expr::Sig { name: src, .. },
+                ..
+            } = s
+            {
+                let flat = idx[0].as_u64().expect("constant flat index");
+                if name == "arr_desc" {
+                    desc_writes.push((flat, src.as_str()));
+                } else if name == "arr_asc" {
+                    asc_writes.push((flat, src.as_str()));
+                }
+            }
+        }
+        assert_eq!(
+            desc_writes,
+            vec![(3, "a"), (2, "b"), (1, "c"), (0, "d")],
+            "descending [3:0] positional pattern must map first element to flat index 3"
+        );
+        assert_eq!(
+            asc_writes,
+            vec![(0, "a"), (1, "b"), (2, "c"), (3, "d")],
+            "ascending [0:3] positional pattern must map first element to flat index 0"
+        );
     }
 }
