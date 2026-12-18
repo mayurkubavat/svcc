@@ -1683,14 +1683,17 @@ impl<'a> Em<'a> {
                                 // Only the bits that fall inside the target are written.
                                 let p = format!("_p{}", env.depth + 1);
                                 let write = if sel.w == 1 {
-                                    format!("if ({p} >= 0 && {p} < {}) {v}[{p}] = {value};", bty.w)
+                                    format!(
+                                        "if ({p} >= 0 && {p} < {}) {v}[int({p})] = {value};",
+                                        bty.w
+                                    )
                                 } else {
                                     let src = format!(
                                         "const {} _s = {value};",
                                         sc_ty(Ty::unsigned(sel.w))
                                     );
                                     format!(
-                                        "{src} for (int _k = 0; _k < {}; ++_k) if ({p} + _k >= 0 && {p} + _k < {}) {v}[{p} + _k] = bool(_s[_k]);",
+                                        "{src} for (int _k = 0; _k < {}; ++_k) if ({p} + _k >= 0 && {p} + _k < {}) {v}[int({p} + _k)] = bool(_s[_k]);",
                                         sel.w, bty.w
                                     )
                                 };
@@ -2276,6 +2279,7 @@ impl<'a> Em<'a> {
             BinOp::Mul => "*",
             BinOp::Div => "/",
             BinOp::Mod => "%",
+            BinOp::Pow => "**",
             BinOp::BitAnd => "&",
             BinOp::BitOr => "|",
             BinOp::BitXor | BinOp::BitXnor => "^",
@@ -2340,9 +2344,76 @@ impl<'a> Em<'a> {
                     );
                 }
                 let (x, y) = (self.wide(&a, ty), self.wide(&b, ty));
+                if ty.s && ty.w == 64 {
+                    let overflow_res = if op == BinOp::Div {
+                        "(-9223372036854775807LL - 1)"
+                    } else {
+                        "0LL"
+                    };
+                    return val(
+                        format!(
+                            "{t}({y} == 0 ? 0LL : ({x} == (-9223372036854775807LL - 1) && {y} == -1LL ? {overflow_res} : {x} {} {y}))",
+                            sym(op)
+                        ),
+                        Rep::Sc,
+                    );
+                }
                 let zero = if ty.s { "0" } else { "0U" };
                 val(
                     format!("{t}({y} != 0 ? {x} {} {y} : {zero})", sym(op)),
+                    Rep::Sc,
+                )
+            }
+            BinOp::Pow => {
+                let lhs_sc = self.to_sc(a, ty);
+                let rhs_sc = self.to_sc(b, rt);
+                let et = sc_ty(rt);
+                let neg_one_case = if ty.s {
+                    format!(" if (_b == -1) return bool(_e[0]) ? {t}(-1) : {t}(1);")
+                } else {
+                    String::new()
+                };
+                let neg_exp_guard = if rt.s {
+                    format!(
+                        " if (_e < 0) {{ if (_b == 1) return {t}(1);{neg_one_case} return {t}(0); }}"
+                    )
+                } else {
+                    String::new()
+                };
+                let exp_init = if rt.w > 64 {
+                    format!("sc_dt::sc_biguint<{}> _exp(_e);", rt.w)
+                } else {
+                    "uint64_t _exp = _e.to_uint64();".to_string()
+                };
+                let exp_odd = if rt.w > 64 {
+                    "bool(_exp[0])"
+                } else {
+                    "(_exp & 1ULL) != 0ULL"
+                };
+                let exp_shr = if rt.w > 64 {
+                    format!("_exp = sc_dt::sc_biguint<{}>(_exp >> 1);", rt.w)
+                } else {
+                    "_exp >>= 1;".to_string()
+                };
+                let body = if big {
+                    let ut = sc_ty(Ty::unsigned(ty.w));
+                    format!(
+                        "{ut} _acc(1); {ut} _base(_b); while (_exp != 0) {{ if ({exp_odd}) _acc = {ut}(_acc * _base); {exp_shr} if (_exp == 0) break; _base = {ut}(_base * _base); if (_base == 0) return {t}(0); }} return {t}(_acc);"
+                    )
+                } else if ty.w == 64 {
+                    format!(
+                        "uint64_t _acc = 1ULL; uint64_t _base = _b.to_uint64(); while (_exp != 0) {{ if ({exp_odd}) _acc *= _base; {exp_shr} if (_exp == 0) break; _base *= _base; if (_base == 0ULL) return {t}(0); }} return {t}(_acc);"
+                    )
+                } else {
+                    let mask = lit64(mask64(ty.w), 64);
+                    format!(
+                        "uint64_t _acc = 1ULL; uint64_t _base = _b.to_uint64() & {mask}; while (_exp != 0) {{ if ({exp_odd}) _acc = (_acc * _base) & {mask}; {exp_shr} if (_exp == 0) break; _base = (_base * _base) & {mask}; if (_base == 0ULL) return {t}(0); }} return {t}(_acc);"
+                    )
+                };
+                val(
+                    format!(
+                        "[&]() -> {t} {{ const {t} _b = {lhs_sc}; const {et} _e = {rhs_sc}; if (_e == 0) return {t}(1);{neg_exp_guard} if (_b == 0) return {t}(0); if (_b == 1) return {t}(1);{neg_one_case} {exp_init} {body} }}()"
+                    ),
                     Rep::Sc,
                 )
             }
@@ -2422,7 +2493,10 @@ impl<'a> Em<'a> {
                         if in_range {
                             val(format!("({x} >> {y})"), Rep::N64)
                         } else {
-                            val(format!("({x} >> ({y} < 63 ? {y} : 63))"), Rep::N64)
+                            val(
+                                format!("({x} >> (uint64_t({y}) < 63ULL ? uint64_t({y}) : 63ULL))"),
+                                Rep::N64,
+                            )
                         }
                     }
                     _ => {

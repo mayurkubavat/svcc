@@ -834,23 +834,34 @@ fn lift_module(src: &ModSrc, known: &HashMap<String, PortMap>) -> Result<Module,
         let (aliases, inner) = split_copies(body, &sigs).map_err(|e| perr(e.to_string()))?;
         let called: BTreeSet<&String> =
             body_ids.keys().filter(|n| funcs.contains_key(*n)).collect();
+        let mut nba_aliases = Vec::new();
         for a in &aliases {
             let uses = body_ids.get(&a.sig).copied().unwrap_or(0);
             let decls = count_decls(body, &a.local);
             let via_fn = called.iter().any(|f| fn_idents[*f].contains(&a.sig));
-            if uses != 2 || decls != 1 || via_fn {
+            let is_nba = seq && uses > 2 && decls == 1 && !via_fn;
+            if (!is_nba && uses != 2) || decls != 1 || via_fn {
                 return Err(perr(format!(
                     "signal '{}' is used apart from its local copy '{}'",
                     a.sig, a.local
                 )));
             }
+            nba_aliases.push(is_nba);
         }
         let mut b = Body::new(&sigs, &funcs, seq, None);
-        for a in &aliases {
-            b.alias(&a.local, &a.sig, a.array)
+        for (a, &is_nba) in aliases.iter().zip(&nba_aliases) {
+            b.alias(&a.local, &a.sig, a.array, is_nba)
                 .map_err(|e| perr(e.to_string()))?;
         }
         let mut stmts = b.stmts(inner).map_err(|e| perr(e.to_string()))?;
+        for (a, &is_nba) in aliases.iter().zip(&nba_aliases) {
+            if is_nba && b.written.contains(&a.sig) {
+                return Err(perr(format!(
+                    "signal '{}' is written directly while also using NBA copy '{}'",
+                    a.sig, a.local
+                )));
+            }
+        }
         let mut rd = BTreeSet::new();
         reads(&stmts, &fn_reads, &mut rd);
         let alias_names: BTreeSet<String> = aliases

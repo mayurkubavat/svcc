@@ -531,6 +531,8 @@ struct LocalInfo {
     ty: CTy,
     /// The local stands for this signal (copy-in at the top, copy-out at the bottom).
     alias: Option<String>,
+    /// True when the local is a write-only deferred NBA copy (reads go to the signal directly).
+    nba_alias: bool,
     array: bool,
 }
 
@@ -604,6 +606,7 @@ impl<'a> Body<'a> {
                 hdl: hdl.clone(),
                 ty,
                 alias: None,
+                nba_alias: false,
                 array: false,
             },
         );
@@ -611,7 +614,13 @@ impl<'a> Body<'a> {
     }
 
     /// Makes local `name` stand for signal `sig` (C++ identifier of the signal).
-    pub(crate) fn alias(&mut self, name: &str, sig: &str, array: bool) -> Result<(), SvccError> {
+    pub(crate) fn alias(
+        &mut self,
+        name: &str,
+        sig: &str,
+        array: bool,
+        nba_alias: bool,
+    ) -> Result<(), SvccError> {
         let Some(si) = self.sigs.get(sig) else {
             return err(format!("'{sig}' is not a signal"));
         };
@@ -621,6 +630,7 @@ impl<'a> Body<'a> {
                 hdl: si.name.clone(),
                 ty: si.ty,
                 alias: Some(sig.to_string()),
+                nba_alias,
                 array,
             },
         );
@@ -722,6 +732,11 @@ impl<'a> Body<'a> {
                 if l.array {
                     return err(format!("array '{name}' used as a value"));
                 }
+                if l.nba_alias {
+                    return err(format!(
+                        "deferred NBA local copy '{name}' is read inside the same process"
+                    ));
+                }
                 let ty = cty_ty(l.ty);
                 let e = match l.alias {
                     Some(_) => Expr::Sig { name: l.hdl, ty },
@@ -821,6 +836,11 @@ impl<'a> Body<'a> {
                 if let Ast::Id(n) = obj.as_ref() {
                     if let Some(l) = self.lookup(n).cloned() {
                         if l.array {
+                            if l.nba_alias {
+                                return err(format!(
+                                    "deferred NBA local copy '{n}' is read inside the same process"
+                                ));
+                            }
                             let (i, ub) = self.elem_index(&l.alias.unwrap_or_default(), idx)?;
                             let ty = cty_ty(l.ty);
                             return Ok(Self::val(
@@ -1784,8 +1804,9 @@ impl<'a> Body<'a> {
         Ok(())
     }
 
-    /// Storage named by an assignment target: base, element type, out-of-range condition.
-    fn storage(&mut self, a: &Ast) -> Result<(LvBase, CTy, Option<Expr>), SvccError> {
+    /// Storage named by an assignment target: base, element type, out-of-range condition, and
+    /// whether assignments to it are deferred non-blocking updates.
+    fn storage(&mut self, a: &Ast) -> Result<(LvBase, CTy, Option<Expr>, bool), SvccError> {
         match a {
             Ast::Id(n) => {
                 let Some(l) = self.lookup(n).cloned() else {
@@ -1801,7 +1822,7 @@ impl<'a> Body<'a> {
                     Some(_) => LvBase::Sig { name: l.hdl, ty },
                     None => LvBase::Local { name: l.hdl, ty },
                 };
-                Ok((base, l.ty, None))
+                Ok((base, l.ty, None, l.nba_alias))
             }
             Ast::Index(arr, idx) => {
                 let Ast::Id(n) = arr.as_ref() else {
@@ -1824,6 +1845,7 @@ impl<'a> Body<'a> {
                     },
                     l.ty,
                     ub,
+                    l.nba_alias,
                 ))
             }
             _ => err("assignment target"),
@@ -1832,7 +1854,6 @@ impl<'a> Body<'a> {
 
     fn assign(&mut self, lhs: &Ast, rhs: &Ast, out: &mut Vec<Stmt>) -> Result<(), SvccError> {
         let v = self.expr(rhs)?;
-        let nb = false;
         // Whole variable or array element.
         let whole = match lhs {
             Ast::Id(_) => true,
@@ -1842,7 +1863,7 @@ impl<'a> Body<'a> {
             _ => false,
         };
         if whole {
-            let (base, ty, ub) = self.storage(lhs)?;
+            let (base, ty, ub, nb) = self.storage(lhs)?;
             let v = self.assign_conv(ty, v)?;
             self.ub_stmt(out, or_opt(ub, v.ub));
             out.push(Stmt::Assign {
@@ -1855,7 +1876,7 @@ impl<'a> Body<'a> {
         match lhs {
             // One bit: `x[i] = b` assigns `b != 0`.
             Ast::Index(obj, idx) => {
-                let (base, ty, ub0) = self.storage(obj)?;
+                let (base, ty, ub0, nb) = self.storage(obj)?;
                 let w = match ty {
                     CTy::Sc { w, .. } | CTy::Big { w, .. } => w,
                     _ => return err("bit assignment to a built-in variable"),
@@ -1883,7 +1904,7 @@ impl<'a> Body<'a> {
             }
             // `x.range(hi, lo) = v` keeps the low bits of `v`.
             Ast::Method(obj, name, args) if name == "range" && args.len() == 2 => {
-                let (base, ty, ub0) = self.storage(obj)?;
+                let (base, ty, ub0, nb) = self.storage(obj)?;
                 let w = match ty {
                     CTy::Sc { w, .. } | CTy::Big { w, .. } => w,
                     _ => return err("range assignment to a built-in variable"),

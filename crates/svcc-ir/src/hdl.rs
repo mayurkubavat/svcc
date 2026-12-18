@@ -62,6 +62,9 @@ pub enum BinOp {
     Div,
     /// Modulo by zero yields `0`.
     Mod,
+    /// Integer exponentiation `lhs ** rhs` (IEEE 1800-2023 §11.4.3).
+    /// Result has the type of `lhs`; `rhs` retains its own self-determined width and signedness.
+    Pow,
     BitAnd,
     BitOr,
     BitXor,

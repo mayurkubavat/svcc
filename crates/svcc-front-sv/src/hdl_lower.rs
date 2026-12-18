@@ -226,6 +226,8 @@ struct ModState {
     func_stack: Vec<(usize, NodeId, String)>,
     /// Helper signals created for edges on expressions, by expression.
     edge_glue: HashMap<String, String>,
+    /// Scalarize unpacked struct module variables: `(SymbolId, field_path) -> signal name`.
+    unpacked_structs: HashMap<(SymbolId, Vec<String>), String>,
     /// The module is a top of the design: its ports are the design's interface.
     is_top: bool,
 }
@@ -275,6 +277,8 @@ struct Ctx {
     local_names: HashMap<u32, (String, Ty)>,
     /// Explicit `static` procedural locals promoted to module-level signals (`LocalId.0 -> (sig_name, ty)`).
     static_local_sigs: HashMap<u32, (String, Ty)>,
+    /// Scalarized local unpacked struct fields (`(LocalId.0, field_path) -> (local_name, ty)`).
+    local_unpacked_structs: HashMap<(u32, Vec<String>), (String, Ty)>,
     /// Read-only `foreach` index variables (`LocalId.0`) that cannot be assigned inside the loop body.
     readonly_locals: HashSet<u32>,
     /// True while lowering the `for (...)` loop initializer (where `int i = 0` is implicitly automatic).
@@ -295,6 +299,7 @@ impl Ctx {
             locals: Vec::new(),
             local_names: HashMap::new(),
             static_local_sigs: HashMap::new(),
+            local_unpacked_structs: HashMap::new(),
             readonly_locals: HashSet::new(),
             in_for_init: false,
             decls: Vec::new(),
@@ -343,6 +348,54 @@ type VariantKey = (String, String, bool, bool);
 
 fn ity(t: &RtlType) -> Option<Ty> {
     t.integral_shape().map(|(w, s, _)| Ty::new(w, s))
+}
+
+/// Flattens a non-union unpacked struct type into leaf `(field_path, rtl_type, ty)` entries.
+fn flatten_unpacked_struct(rty: &RtlType) -> Option<Vec<(Vec<String>, RtlType, Ty)>> {
+    fn walk(
+        rty: &RtlType,
+        prefix: &mut Vec<String>,
+        out: &mut Vec<(Vec<String>, RtlType, Ty)>,
+    ) -> bool {
+        match rty {
+            RtlType::UnpackedStruct {
+                is_union: false,
+                fields,
+                ..
+            } if !fields.is_empty() => {
+                for (fname, fty) in fields {
+                    prefix.push(fname.clone());
+                    let ok = if matches!(
+                        fty,
+                        RtlType::UnpackedStruct {
+                            is_union: false,
+                            ..
+                        }
+                    ) {
+                        walk(fty, prefix, out)
+                    } else if let Some(ty) = ity(fty) {
+                        out.push((prefix.clone(), fty.clone(), ty));
+                        true
+                    } else {
+                        false
+                    };
+                    prefix.pop();
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut out = Vec::new();
+    let mut prefix = Vec::new();
+    if walk(rty, &mut prefix, &mut out) && !out.is_empty() {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 fn own_toks(t: &Tree, node: NodeId) -> Vec<&str> {
@@ -477,6 +530,21 @@ fn coerce(e: Expr, to: Ty) -> Expr {
     x
 }
 
+/// Context-determined coercion per IEEE 1800-2023 §11.8.2: when widening a signed operand into
+/// an unsigned context, reinterpret as unsigned first so extension zero-fills instead of
+/// sign-extending.
+fn coerce_ctx(e: Expr, to: Ty) -> Expr {
+    let from = e.ty();
+    if from == to {
+        return e;
+    }
+    if to.w > from.w && !to.s && from.s {
+        let u_from = coerce(e, Ty::new(from.w, false));
+        return coerce(u_from, to);
+    }
+    coerce(e, to)
+}
+
 fn truth(e: Expr) -> Expr {
     let t = e.ty();
     if t.w == 1 {
@@ -528,6 +596,26 @@ fn add_dyn(a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {
             Some(bin(BinOp::Add, coerce(a, ty), coerce(b, ty), ty))
         }
     }
+}
+
+/// Base root of a scalarized unpacked struct variable (module signal or process local).
+#[derive(Clone)]
+enum UnpackedRoot {
+    Sym(SymbolId),
+    Local(u32),
+}
+
+fn contains_pow_expr(t: &Tree, node: NodeId) -> bool {
+    if t.kind(node) == SyntaxKind::BinaryExpr && own_toks(t, node).first() == Some(&"**") {
+        return true;
+    }
+    t.children(node).any(|c| contains_pow_expr(t, c))
+}
+
+fn expr_kids_of(t: &Tree, node: NodeId) -> Vec<NodeId> {
+    t.children(node)
+        .filter(|&c| !matches!(t.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel))
+        .collect()
 }
 
 /// Position of a selected slice inside its base.
@@ -784,6 +872,44 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 SymbolKind::Var | SymbolKind::Net { .. } => {
+                    if let RtlType::UnpackedStruct {
+                        is_union: false, ..
+                    } = &sym.ty
+                    {
+                        if let Some(leaves) = flatten_unpacked_struct(&sym.ty) {
+                            if let SymbolKind::Net { net_type } = &sym.kind {
+                                if !matches!(net_type.as_str(), "wire" | "tri" | "uwire") {
+                                    self.err(
+                                        sym.loc,
+                                        format!("net type '{net_type}' is not supported"),
+                                    );
+                                }
+                            }
+                            for (path, _frty, fty) in leaves {
+                                let base = format!("{}__{}", sym.rel_path, path.join("__"));
+                                let nm = self.m.unique(&base);
+                                self.m.unpacked_structs.insert((sid, path), nm.clone());
+                                self.m.sigs.insert(
+                                    nm.clone(),
+                                    SigInfo {
+                                        ty: fty,
+                                        scalar: false,
+                                        dims: Vec::new(),
+                                        dim_bounds: Vec::new(),
+                                        is_input: false,
+                                    },
+                                );
+                                self.m.signals.push(hdl::Signal {
+                                    name: nm,
+                                    ty: fty,
+                                    scalar: false,
+                                    dims: Vec::new(),
+                                    init: None,
+                                });
+                            }
+                            continue;
+                        }
+                    }
                     let (ty, dims, dim_bounds) = match &sym.ty {
                         RtlType::UnpackedArray { elem, dims } => {
                             let Some(ty) = ity(elem) else {
@@ -876,11 +1002,8 @@ impl<'a> Lowerer<'a> {
                 };
                 let Some(ty) = ity(&sym.ty) else { continue };
                 let ctx = Ctx::new(id, &sym.init_scope_prefix, &[]);
-                let mut arena = ExprArena::new();
                 let lhs_ty = sym.ty.clone();
-                let bound =
-                    self.with_binder(&ctx, &mut arena, |b| b.bind_assigned(tree, node, &lhs_ty));
-                let Some(rhs) = bound.and_then(|e| self.conv(&arena, e, &ctx)) else {
+                let Some(rhs) = self.lower_expr_assigned(tree, node, &lhs_ty, &ctx) else {
                     continue;
                 };
                 let pname = self.m.unique(&format!("assign_{nm}"));
@@ -2283,10 +2406,21 @@ impl<'a> Lowerer<'a> {
             }
             SyntaxKind::SeqBlock => {
                 let saved = ctx.locals.len();
+                let decls_before = ctx.decls.len();
+                let mut block_body = Vec::new();
                 for ch in t.children(node) {
-                    self.stmt(tree, ch, ctx, out);
+                    self.stmt(tree, ch, ctx, &mut block_body);
                 }
                 ctx.locals.truncate(saved);
+                let block_locals: Vec<LocalVar> = ctx.decls.drain(decls_before..).collect();
+                if block_locals.is_empty() {
+                    out.extend(block_body);
+                } else {
+                    out.push(Stmt::Block {
+                        locals: block_locals,
+                        body: block_body,
+                    });
+                }
             }
             SyntaxKind::DataDecl | SyntaxKind::ParamDecl => self.local_decl(tree, node, ctx, out),
             SyntaxKind::IfStmt => {
@@ -2354,10 +2488,7 @@ impl<'a> Lowerer<'a> {
                             signed: ret.s,
                             four_state: true,
                         };
-                        let mut arena = ExprArena::new();
-                        let b =
-                            self.with_binder(ctx, &mut arena, |b| b.bind_assigned(tree, v, &rt));
-                        let Some(e) = b.and_then(|e| self.conv(&arena, e, ctx)) else {
+                        let Some(e) = self.lower_expr_assigned(tree, v, &rt, ctx) else {
                             return;
                         };
                         coerce(e, ret)
@@ -2439,13 +2570,6 @@ impl<'a> Lowerer<'a> {
                 b.resolve_subroutine_dtype(tree, dt, Some(d), Some(inst), &prefix)
             });
             let Some(rty) = rty else { continue };
-            let Some(ty) = ity(&rty) else {
-                self.err(
-                    loc,
-                    format!("local variable '{name}' must have a packed integral type"),
-                );
-                continue;
-            };
             let init = t.children(d).find(|&c| {
                 !matches!(
                     t.kind(c),
@@ -2454,6 +2578,79 @@ impl<'a> Lowerer<'a> {
             });
             let is_explicit_static = own.contains(&"static");
             let is_explicit_auto = own.contains(&"automatic");
+            if let RtlType::UnpackedStruct {
+                is_union: false, ..
+            } = &rty
+            {
+                if let Some(leaves) = flatten_unpacked_struct(&rty) {
+                    if init.is_some()
+                        && !is_explicit_static
+                        && !is_explicit_auto
+                        && !ctx.in_for_init
+                        && ctx.func_ret.is_none()
+                    {
+                        self.err(
+                            loc,
+                            format!(
+                                "implicitly static procedural variable '{name}' with an inline initializer requires explicit 'static' or 'automatic' lifetime (IEEE 1800-2023 §6.21)"
+                            ),
+                        );
+                        continue;
+                    }
+                    let id = LocalId(self.next_local);
+                    self.next_local += 1;
+                    for (path, _frty, fty) in &leaves {
+                        let base = format!("{}_{}", sanitize(&name), path.join("_"));
+                        let mut cname = base.clone();
+                        let mut n = 1;
+                        while !ctx.used.insert(cname.clone()) || self.m.used.contains(&cname) {
+                            cname = format!("{base}_{n}");
+                            n += 1;
+                        }
+                        ctx.local_unpacked_structs
+                            .insert((id.0, path.clone()), (cname.clone(), *fty));
+                        ctx.decls.push(LocalVar {
+                            name: cname,
+                            ty: *fty,
+                        });
+                    }
+                    ctx.locals.push((
+                        name.to_string(),
+                        LocalBinding {
+                            id,
+                            ty: rty.clone(),
+                            packed_bounds: None,
+                            cval: None,
+                        },
+                    ));
+                    if let Some(init_n) = init {
+                        let mut a2 = ExprArena::new();
+                        if let Some(rb) =
+                            self.with_binder(ctx, &mut a2, |b| b.bind_assigned(tree, init_n, &rty))
+                        {
+                            self.assign_unpacked_struct_rhs(
+                                &a2,
+                                &UnpackedRoot::Local(id.0),
+                                &[],
+                                &rty,
+                                rb,
+                                false,
+                                ctx,
+                                out,
+                                loc,
+                            );
+                        }
+                    }
+                    continue;
+                }
+            }
+            let Some(ty) = ity(&rty) else {
+                self.err(
+                    loc,
+                    format!("local variable '{name}' must have a packed integral type"),
+                );
+                continue;
+            };
             // IEEE 1800-2023 §6.21: a procedural local variable with an inline initializer in a
             // static procedural block (outside `for` loop headers and functions) must specify an
             // explicit `static` or `automatic` lifetime qualifier.
@@ -2531,11 +2728,7 @@ impl<'a> Lowerer<'a> {
             }
             // The initializer is bound before the new name becomes visible.
             let init_e = match init {
-                Some(n) => {
-                    let mut a2 = ExprArena::new();
-                    let b = self.with_binder(ctx, &mut a2, |b| b.bind_assigned(tree, n, &rty));
-                    b.and_then(|e| self.conv(&a2, e, ctx))
-                }
+                Some(n) => self.lower_expr_assigned(tree, n, &rty, ctx),
                 None => None,
             };
             let cname = self.new_local(ctx, &name, rty, ty);
@@ -3207,6 +3400,19 @@ impl<'a> Lowerer<'a> {
             }
             return;
         }
+        if matches!(
+            lhs_rty,
+            RtlType::UnpackedStruct {
+                is_union: false,
+                ..
+            }
+        ) && (op == "=" || op == "<=")
+        {
+            if let Some(rn) = rhs_n {
+                self.struct_assignment(tree, &arena, lhs_b, rn, nb, ctx, out, loc);
+            }
+            return;
+        }
         let Some(lty) = ity(&lhs_rty) else {
             self.err(
                 loc,
@@ -3220,8 +3426,7 @@ impl<'a> Lowerer<'a> {
 
         let rhs = if op == "=" || op == "<=" {
             let Some(rn) = rhs_n else { return };
-            let b = self.with_binder(ctx, &mut arena, |b| b.bind_assigned(tree, rn, &lhs_rty));
-            let Some(e) = b.and_then(|e| self.conv(&arena, e, ctx)) else {
+            let Some(e) = self.lower_expr_assigned(tree, rn, &lhs_rty, ctx) else {
                 return;
             };
             coerce(e, lty)
@@ -3274,7 +3479,7 @@ impl<'a> Lowerer<'a> {
                     let Some(r) = b.and_then(|e| self.conv(&arena, e, ctx)) else {
                         return;
                     };
-                    coerce(bin(bop, coerce(cur, cty), coerce(r, cty), cty), lty)
+                    coerce(bin(bop, coerce_ctx(cur, cty), coerce_ctx(r, cty), cty), lty)
                 }
             }
         };
@@ -3457,6 +3662,674 @@ impl<'a> Lowerer<'a> {
                 loc,
                 "array assignment needs a whole array of the same shape or an assignment pattern on the right",
             ),
+        }
+    }
+
+    /// Walks nested unpacked struct `Member` nodes down to the root `Symbol` or `Local`.
+    fn resolve_unpacked_root(
+        &mut self,
+        a: &ExprArena,
+        id: ExprId,
+        ctx: &Ctx,
+        loc: Loc,
+    ) -> Option<(UnpackedRoot, Vec<String>)> {
+        let mut path = Vec::new();
+        let mut cur = id;
+        loop {
+            match &a.get(cur).kind {
+                ExprKind::Member {
+                    base,
+                    field,
+                    packed_slice: None,
+                } => {
+                    path.push(field.clone());
+                    cur = *base;
+                }
+                ExprKind::Symbol(sid) => {
+                    let sym = self.design.symbol(*sid);
+                    if sym.instance != ctx.inst {
+                        self.err(
+                            loc,
+                            format!(
+                                "hierarchical reference to '{}' is not supported",
+                                sym.full_path
+                            ),
+                        );
+                        return None;
+                    }
+                    path.reverse();
+                    return Some((UnpackedRoot::Sym(*sid), path));
+                }
+                ExprKind::Local(lid) => {
+                    path.reverse();
+                    return Some((UnpackedRoot::Local(lid.0), path));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Resolves an unpacked struct leaf field expression to its scalarized `LvBase`.
+    fn resolve_unpacked_leaf(
+        &mut self,
+        a: &ExprArena,
+        id: ExprId,
+        ctx: &Ctx,
+        for_write: bool,
+    ) -> Option<LvBase> {
+        let loc = a.get(id).loc;
+        let Some((root, path)) = self.resolve_unpacked_root(a, id, ctx, loc) else {
+            self.err(loc, "unpacked struct members are not supported here");
+            return None;
+        };
+        match root {
+            UnpackedRoot::Sym(sid) => {
+                let Some(name) = self.m.unpacked_structs.get(&(sid, path)).cloned() else {
+                    self.err(loc, "unknown unpacked struct field");
+                    return None;
+                };
+                let info = self.m.sigs.get(&name)?.clone();
+                if for_write && info.is_input {
+                    self.err(loc, format!("assignment to input port '{name}'"));
+                    return None;
+                }
+                Some(LvBase::Sig { name, ty: info.ty })
+            }
+            UnpackedRoot::Local(lid) => {
+                if for_write && ctx.readonly_locals.contains(&lid) {
+                    self.err(
+                        loc,
+                        "cannot assign to a read-only 'foreach' loop index variable (IEEE 1800-2023 §12.7.3)",
+                    );
+                    return None;
+                }
+                let Some((name, ty)) = ctx.local_unpacked_structs.get(&(lid, path)).cloned() else {
+                    self.err(loc, "unknown local unpacked struct field");
+                    return None;
+                };
+                Some(LvBase::Local { name, ty })
+            }
+        }
+    }
+
+    /// Whole or sub-struct unpacked struct assignment: copy from another unpacked struct,
+    /// conditional expression, or assignment pattern.
+    #[allow(clippy::too_many_arguments)]
+    fn struct_assignment(
+        &mut self,
+        tree: usize,
+        arena: &ExprArena,
+        lhs_b: ExprId,
+        rhs_n: NodeId,
+        nb: bool,
+        ctx: &mut Ctx,
+        out: &mut Vec<Stmt>,
+        loc: Loc,
+    ) {
+        let Some((root, prefix)) = self.resolve_unpacked_root(arena, lhs_b, ctx, loc) else {
+            self.err(loc, "unsupported unpacked struct assignment target");
+            return;
+        };
+        let lhs_rty = arena.get(lhs_b).ty.clone();
+        let mut a2 = ExprArena::new();
+        let rb_try = {
+            let mut b = ExprBinder::new(
+                self.trees,
+                self.design,
+                ctx.inst,
+                &ctx.prefix,
+                &ctx.gen_consts,
+                &mut a2,
+            );
+            for (n, l) in &ctx.locals {
+                b.insert_local(n.clone(), l.clone());
+            }
+            let r = b.bind_assigned(tree, rhs_n, &lhs_rty);
+            if b.diags.is_empty() {
+                r
+            } else {
+                None
+            }
+        };
+        let rb = match rb_try {
+            Some(r) => r,
+            None => {
+                // Fallback for structurally identical unpacked structs when a local typedef
+                // drops its nominal name in `resolve_subroutine_dtype`.
+                a2 = ExprArena::new();
+                let Some(r) = self.with_binder(ctx, &mut a2, |b| b.bind_self(tree, rhs_n)) else {
+                    return;
+                };
+                let rhs_rty = &a2.get(r).ty;
+                let compat = match (
+                    flatten_unpacked_struct(&lhs_rty),
+                    flatten_unpacked_struct(rhs_rty),
+                ) {
+                    (Some(lf), Some(rf)) => {
+                        lf.len() == rf.len()
+                            && lf
+                                .iter()
+                                .zip(rf.iter())
+                                .all(|((lp, _, lt), (rp, _, rt))| lp == rp && lt.w == rt.w)
+                    }
+                    _ => false,
+                };
+                if !compat {
+                    self.err(loc, "incompatible types in unpacked aggregate assignment");
+                    return;
+                }
+                r
+            }
+        };
+        self.assign_unpacked_struct_rhs(&a2, &root, &prefix, &lhs_rty, rb, nb, ctx, out, loc);
+    }
+
+    /// Expands an assignment of bound `rhs_id` (type `rty`) into all leaf signals/locals under
+    /// `(root, prefix)`.
+    #[allow(clippy::too_many_arguments)]
+    fn assign_unpacked_struct_rhs(
+        &mut self,
+        a: &ExprArena,
+        root: &UnpackedRoot,
+        prefix: &[String],
+        rty: &RtlType,
+        rhs_id: ExprId,
+        nb: bool,
+        ctx: &mut Ctx,
+        out: &mut Vec<Stmt>,
+        loc: Loc,
+    ) {
+        let make_lhs = |lw: &mut Self, full_path: Vec<String>| -> Option<Lval> {
+            match root {
+                UnpackedRoot::Sym(sid) => {
+                    let name = lw.m.unpacked_structs.get(&(*sid, full_path)).cloned()?;
+                    let info = lw.m.sigs.get(&name)?;
+                    Some(Lval {
+                        base: LvBase::Sig { name, ty: info.ty },
+                        sel: None,
+                    })
+                }
+                UnpackedRoot::Local(lid) => {
+                    let (name, ty) = ctx.local_unpacked_structs.get(&(*lid, full_path)).cloned()?;
+                    Some(Lval {
+                        base: LvBase::Local { name, ty },
+                        sel: None,
+                    })
+                }
+            }
+        };
+
+        if let Some(lty) = ity(rty) {
+            let Some(lv) = make_lhs(self, prefix.to_vec()) else {
+                self.err(loc, "unknown unpacked struct leaf field");
+                return;
+            };
+            let Some(val) = self.conv(a, rhs_id, ctx) else {
+                return;
+            };
+            let nonblocking = nb && !matches!(lv.base, LvBase::Local { .. });
+            out.push(Stmt::Assign {
+                lhs: lv,
+                rhs: coerce(val, lty),
+                nonblocking,
+            });
+            return;
+        }
+
+        let RtlType::UnpackedStruct {
+            is_union: false,
+            fields,
+            ..
+        } = rty
+        else {
+            self.err(loc, "unsupported unpacked struct type in assignment");
+            return;
+        };
+
+        match &a.get(rhs_id).kind.clone() {
+            ExprKind::Cond {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                let Some(c) = self.conv(a, *cond, ctx).map(truth) else {
+                    return;
+                };
+                let mut then_s = Vec::new();
+                let mut else_s = Vec::new();
+                self.assign_unpacked_struct_rhs(
+                    a,
+                    root,
+                    prefix,
+                    rty,
+                    *then_val,
+                    nb,
+                    ctx,
+                    &mut then_s,
+                    loc,
+                );
+                self.assign_unpacked_struct_rhs(
+                    a,
+                    root,
+                    prefix,
+                    rty,
+                    *else_val,
+                    nb,
+                    ctx,
+                    &mut else_s,
+                    loc,
+                );
+                out.push(Stmt::If {
+                    cond: c,
+                    then_s,
+                    else_s,
+                });
+            }
+            ExprKind::AssignPattern(items) => {
+                let default = items
+                    .iter()
+                    .find(|(k, _)| k.as_deref() == Some("default"))
+                    .map(|(_, e)| *e);
+                let has_named = items
+                    .iter()
+                    .any(|(k, _)| k.as_deref().is_some_and(|k| k != "default"));
+                let positional: Vec<ExprId> = items
+                    .iter()
+                    .filter(|(k, _)| k.is_none())
+                    .map(|(_, e)| *e)
+                    .collect();
+                for (idx, (fname, fty)) in fields.iter().enumerate() {
+                    let field_rhs = if has_named {
+                        items
+                            .iter()
+                            .find(|(k, _)| k.as_deref() == Some(fname.as_str()))
+                            .map(|(_, e)| *e)
+                            .or(default)
+                    } else {
+                        positional.get(idx).copied().or(default)
+                    };
+                    let Some(frhs) = field_rhs else {
+                        self.err(
+                            loc,
+                            format!("missing field '{fname}' in unpacked struct assignment pattern"),
+                        );
+                        return;
+                    };
+                    let mut sub_prefix = prefix.to_vec();
+                    sub_prefix.push(fname.clone());
+                    self.assign_unpacked_struct_rhs(
+                        a,
+                        root,
+                        &sub_prefix,
+                        fty,
+                        frhs,
+                        nb,
+                        ctx,
+                        out,
+                        loc,
+                    );
+                }
+            }
+            ExprKind::Symbol(_)
+            | ExprKind::Local(_)
+            | ExprKind::Member {
+                packed_slice: None, ..
+            } => {
+                let Some((src_root, src_prefix)) = self.resolve_unpacked_root(a, rhs_id, ctx, loc)
+                else {
+                    self.err(loc, "unsupported unpacked struct source expression");
+                    return;
+                };
+                let Some(leaves) = flatten_unpacked_struct(rty) else {
+                    self.err(loc, "unsupported unpacked struct type in assignment");
+                    return;
+                };
+                for (rel_path, _frty, fty) in leaves {
+                    let mut dst_path = prefix.to_vec();
+                    dst_path.extend(rel_path.iter().cloned());
+                    let mut src_path = src_prefix.clone();
+                    src_path.extend(rel_path);
+                    let Some(lv) = make_lhs(self, dst_path) else {
+                        self.err(loc, "unknown unpacked struct target field");
+                        return;
+                    };
+                    let src_expr = match &src_root {
+                        UnpackedRoot::Sym(sid) => {
+                            let Some(sname) =
+                                self.m.unpacked_structs.get(&(*sid, src_path)).cloned()
+                            else {
+                                self.err(loc, "unknown unpacked struct source field");
+                                return;
+                            };
+                            let sty = self.m.sigs.get(&sname).map(|s| s.ty).unwrap_or(fty);
+                            Expr::Sig {
+                                name: sname,
+                                ty: sty,
+                            }
+                        }
+                        UnpackedRoot::Local(lid) => {
+                            let Some((sname, sty)) =
+                                ctx.local_unpacked_structs.get(&(*lid, src_path)).cloned()
+                            else {
+                                self.err(loc, "unknown local unpacked struct source field");
+                                return;
+                            };
+                            Expr::Local {
+                                name: sname,
+                                ty: sty,
+                            }
+                        }
+                    };
+                    let nonblocking = nb && !matches!(lv.base, LvBase::Local { .. });
+                    out.push(Stmt::Assign {
+                        lhs: lv,
+                        rhs: coerce(src_expr, fty),
+                        nonblocking,
+                    });
+                }
+            }
+            _ => {
+                self.err(
+                    loc,
+                    "unpacked struct assignment needs a struct value, ternary, or assignment pattern on the right",
+                );
+            }
+        }
+    }
+
+    /// Lowers an RHS expression assigned to `lhs_rty`, handling both standard `svlang` binding
+    /// and runtime `**` (exponentiation with non-constant exponent per IEEE 1800-2023 §11.4.3).
+    fn lower_expr_assigned(
+        &mut self,
+        tree: usize,
+        rn: NodeId,
+        lhs_rty: &RtlType,
+        ctx: &Ctx,
+    ) -> Option<Expr> {
+        if !contains_pow_expr(&self.trees[tree], rn) {
+            let mut arena = ExprArena::new();
+            let b = self.with_binder(ctx, &mut arena, |b| b.bind_assigned(tree, rn, lhs_rty))?;
+            return self.conv(&arena, b, ctx);
+        }
+        // Try standard svlang binding silently first (handles constant-folded `**` and `2**u`).
+        let mut arena = ExprArena::new();
+        let tried = {
+            let mut b = ExprBinder::new(
+                self.trees,
+                self.design,
+                ctx.inst,
+                &ctx.prefix,
+                &ctx.gen_consts,
+                &mut arena,
+            );
+            for (n, l) in &ctx.locals {
+                b.insert_local(n.clone(), l.clone());
+            }
+            let r = b.bind_assigned(tree, rn, lhs_rty);
+            if b.diags.is_empty() {
+                r
+            } else {
+                None
+            }
+        };
+        if let Some(e) = tried {
+            return self.conv(&arena, e, ctx);
+        }
+        let lty = ity(lhs_rty)?;
+        let self_ty = self.peek_pow_self_shape(tree, rn, ctx)?;
+        let rhs_ctx = Ty::new(lty.w.max(self_ty.w), self_ty.s);
+        let e = self.lower_pow_node(tree, rn, Some(rhs_ctx), ctx)?;
+        Some(coerce(e, lty))
+    }
+
+    /// Computes self-determined `(width, signed)` for an expression tree that may contain `**`.
+    fn peek_pow_self_shape(&mut self, tree: usize, mut node: NodeId, ctx: &Ctx) -> Option<Ty> {
+        let t = &self.trees[tree];
+        while t.kind(node) == SyntaxKind::ParenExpr {
+            let kids = expr_kids_of(t, node);
+            node = *kids.first()?;
+        }
+        if !contains_pow_expr(t, node) {
+            let mut arena = ExprArena::new();
+            let (w, s, _) = self.with_binder(ctx, &mut arena, |b| b.peek_self_shape(tree, node))?;
+            return Some(Ty::new(w, s));
+        }
+        let kids = expr_kids_of(t, node);
+        match t.kind(node) {
+            SyntaxKind::BinaryExpr => {
+                let op = own_toks(t, node).first().copied()?;
+                let (ln, rn) = (*kids.first()?, *kids.get(1)?);
+                match op {
+                    "**" | "<<" | "<<<" | ">>" | ">>>" => self.peek_pow_self_shape(tree, ln, ctx),
+                    "==" | "!=" | "===" | "!==" | "==?" | "!=?" | "<" | "<=" | ">" | ">="
+                    | "&&" | "||" | "->" | "<->" => Some(Ty::BIT),
+                    _ => {
+                        let lt = self.peek_pow_self_shape(tree, ln, ctx)?;
+                        let rt = self.peek_pow_self_shape(tree, rn, ctx)?;
+                        Some(Ty::new(lt.w.max(rt.w), lt.s && rt.s))
+                    }
+                }
+            }
+            SyntaxKind::PrefixExpr => {
+                let op = own_toks(t, node).first().copied()?;
+                let an = *kids.first()?;
+                match op {
+                    "!" | "&" | "~&" | "|" | "~|" | "^" | "~^" | "^~" => Some(Ty::BIT),
+                    _ => self.peek_pow_self_shape(tree, an, ctx),
+                }
+            }
+            SyntaxKind::CondExpr => {
+                let (tn, en) = (*kids.get(1)?, *kids.get(2)?);
+                let tt = self.peek_pow_self_shape(tree, tn, ctx)?;
+                let et = self.peek_pow_self_shape(tree, en, ctx)?;
+                Some(Ty::new(tt.w.max(et.w), tt.s && et.s))
+            }
+            SyntaxKind::ConcatExpr => {
+                let mut total = 0u32;
+                for k in kids {
+                    total += self.peek_pow_self_shape(tree, k, ctx)?.w;
+                }
+                Some(Ty::unsigned(total.max(1)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Recursively lowers a CST expression containing runtime `**` using IEEE 1800-2023 width
+    /// and signedness rules (`lhs` context-determined, `rhs` of `**` strictly self-determined).
+    fn lower_pow_node(
+        &mut self,
+        tree: usize,
+        mut node: NodeId,
+        ctx_ty: Option<Ty>,
+        ctx: &Ctx,
+    ) -> Option<Expr> {
+        let t = &self.trees[tree];
+        while t.kind(node) == SyntaxKind::ParenExpr {
+            let kids = expr_kids_of(t, node);
+            node = *kids.first()?;
+        }
+        if !contains_pow_expr(t, node) {
+            let mut arena = ExprArena::new();
+            let b = match ctx_ty {
+                Some(ct) => {
+                    self.with_binder(ctx, &mut arena, |b| b.bind_with_context(tree, node, ct.w, ct.s))
+                }
+                None => self.with_binder(ctx, &mut arena, |b| b.bind_self(tree, node)),
+            }?;
+            let e = self.conv(&arena, b, ctx)?;
+            return Some(match ctx_ty {
+                Some(ct) => coerce_ctx(e, ct),
+                None => e,
+            });
+        }
+        let loc = self.node_loc(ctx, tree, node);
+        let t = &self.trees[tree];
+        let kids = expr_kids_of(t, node);
+        match t.kind(node) {
+            SyntaxKind::BinaryExpr => {
+                let op = own_toks(t, node).first().copied()?;
+                let (ln, rn) = (*kids.first()?, *kids.get(1)?);
+                match op {
+                    "**" => {
+                        let ls = self.peek_pow_self_shape(tree, ln, ctx)?;
+                        let target = ctx_ty.unwrap_or(ls);
+                        let l = self.lower_pow_node(tree, ln, Some(target), ctx)?;
+                        let r = self.lower_pow_node(tree, rn, None, ctx)?;
+                        Some(bin(BinOp::Pow, coerce_ctx(l, target), r, target))
+                    }
+                    "<<" | "<<<" | ">>" | ">>>" => {
+                        let ls = self.peek_pow_self_shape(tree, ln, ctx)?;
+                        let target = ctx_ty.unwrap_or(ls);
+                        let l = self.lower_pow_node(tree, ln, Some(target), ctx)?;
+                        let r = self.lower_pow_node(tree, rn, None, ctx)?;
+                        let rt = r.ty();
+                        let bop = match op {
+                            "<<" | "<<<" => BinOp::Shl,
+                            ">>" => BinOp::LShr,
+                            _ if target.s => BinOp::AShr,
+                            _ => BinOp::LShr,
+                        };
+                        Some(bin(
+                            bop,
+                            coerce_ctx(l, target),
+                            coerce(r, Ty::unsigned(rt.w)),
+                            target,
+                        ))
+                    }
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "~^" | "^~" => {
+                        let ls = self.peek_pow_self_shape(tree, ln, ctx)?;
+                        let rs = self.peek_pow_self_shape(tree, rn, ctx)?;
+                        let own = Ty::new(ls.w.max(rs.w), ls.s && rs.s);
+                        let target = match ctx_ty {
+                            Some(ct) => Ty::new(ct.w.max(own.w), ct.s),
+                            None => own,
+                        };
+                        let l = self.lower_pow_node(tree, ln, Some(target), ctx)?;
+                        let r = self.lower_pow_node(tree, rn, Some(target), ctx)?;
+                        let bop = match op {
+                            "+" => BinOp::Add,
+                            "-" => BinOp::Sub,
+                            "*" => BinOp::Mul,
+                            "/" => BinOp::Div,
+                            "%" => BinOp::Mod,
+                            "&" => BinOp::BitAnd,
+                            "|" => BinOp::BitOr,
+                            "^" => BinOp::BitXor,
+                            _ => BinOp::BitXnor,
+                        };
+                        let out = bin(bop, coerce_ctx(l, target), coerce_ctx(r, target), target);
+                        Some(match ctx_ty {
+                            Some(ct) => coerce_ctx(out, ct),
+                            None => out,
+                        })
+                    }
+                    "==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=" => {
+                        let ls = self.peek_pow_self_shape(tree, ln, ctx)?;
+                        let rs = self.peek_pow_self_shape(tree, rn, ctx)?;
+                        let op_ctx = Ty::new(ls.w.max(rs.w), ls.s && rs.s);
+                        let l = self.lower_pow_node(tree, ln, Some(op_ctx), ctx)?;
+                        let r = self.lower_pow_node(tree, rn, Some(op_ctx), ctx)?;
+                        let bop = match op {
+                            "==" | "===" => BinOp::Eq,
+                            "!=" | "!==" => BinOp::Ne,
+                            "<" => BinOp::Lt,
+                            "<=" => BinOp::Le,
+                            ">" => BinOp::Gt,
+                            _ => BinOp::Ge,
+                        };
+                        let cmp = bin(bop, coerce_ctx(l, op_ctx), coerce_ctx(r, op_ctx), Ty::BIT);
+                        Some(match ctx_ty {
+                            Some(ct) => coerce_ctx(cmp, ct),
+                            None => cmp,
+                        })
+                    }
+                    _ => {
+                        self.err(loc, format!("unsupported operator '{op}' around '**'"));
+                        None
+                    }
+                }
+            }
+            SyntaxKind::PrefixExpr => {
+                let op = own_toks(t, node).first().copied()?;
+                let an = *kids.first()?;
+                let s = self.peek_pow_self_shape(tree, an, ctx)?;
+                let target = ctx_ty.unwrap_or(s);
+                let e = match op {
+                    "+" => coerce_ctx(self.lower_pow_node(tree, an, Some(target), ctx)?, target),
+                    "-" => Expr::Unary {
+                        op: UnOp::Neg,
+                        arg: Box::new(coerce_ctx(
+                            self.lower_pow_node(tree, an, Some(target), ctx)?,
+                            target,
+                        )),
+                        ty: target,
+                    },
+                    "~" => Expr::Unary {
+                        op: UnOp::BitNot,
+                        arg: Box::new(coerce_ctx(
+                            self.lower_pow_node(tree, an, Some(target), ctx)?,
+                            target,
+                        )),
+                        ty: target,
+                    },
+                    "!" => lnot(truth(self.lower_pow_node(tree, an, None, ctx)?)),
+                    _ => {
+                        self.err(loc, format!("unsupported unary operator '{op}' around '**'"));
+                        return None;
+                    }
+                };
+                Some(match ctx_ty {
+                    Some(ct) => coerce_ctx(e, ct),
+                    None => e,
+                })
+            }
+            SyntaxKind::CondExpr => {
+                let (cn, tn, en) = (*kids.first()?, *kids.get(1)?, *kids.get(2)?);
+                let c = truth(self.lower_pow_node(tree, cn, None, ctx)?);
+                let ts = self.peek_pow_self_shape(tree, tn, ctx)?;
+                let es = self.peek_pow_self_shape(tree, en, ctx)?;
+                let own = Ty::new(ts.w.max(es.w), ts.s && es.s);
+                let target = match ctx_ty {
+                    Some(ct) => Ty::new(ct.w.max(own.w), ct.s),
+                    None => own,
+                };
+                let t_e = self.lower_pow_node(tree, tn, Some(target), ctx)?;
+                let e_e = self.lower_pow_node(tree, en, Some(target), ctx)?;
+                let out = Expr::Cond {
+                    cond: Box::new(c),
+                    then_e: Box::new(coerce_ctx(t_e, target)),
+                    else_e: Box::new(coerce_ctx(e_e, target)),
+                    ty: target,
+                };
+                Some(match ctx_ty {
+                    Some(ct) => coerce_ctx(out, ct),
+                    None => out,
+                })
+            }
+            SyntaxKind::ConcatExpr => {
+                let mut ps = Vec::new();
+                for k in kids {
+                    ps.push(self.lower_pow_node(tree, k, None, ctx)?);
+                }
+                let total: u32 = ps.iter().map(|p| p.ty().w).sum();
+                let out = if ps.len() == 1 {
+                    coerce(ps.pop().expect("one part"), Ty::unsigned(total))
+                } else {
+                    Expr::Concat {
+                        parts: ps,
+                        ty: Ty::unsigned(total),
+                    }
+                };
+                Some(match ctx_ty {
+                    Some(ct) => coerce_ctx(out, ct),
+                    None => out,
+                })
+            }
+            _ => {
+                self.err(loc, "unsupported expression form around '**'");
+                None
+            }
         }
     }
 
@@ -3672,6 +4545,12 @@ impl<'a> Lowerer<'a> {
                     },
                     *w,
                 ))
+            }
+            ExprKind::Member {
+                packed_slice: None, ..
+            } => {
+                let base = self.resolve_unpacked_leaf(a, id, ctx, true)?;
+                Some(Lval { base, sel: None })
             }
             ExprKind::CastFourState { arg, .. } => self.lval(a, *arg, ctx),
             _ => {
@@ -3928,7 +4807,7 @@ impl<'a> Lowerer<'a> {
                             B::BitXor => BinOp::BitXor,
                             _ => BinOp::BitXnor,
                         };
-                        bin(o, coerce(l, ty), coerce(r, ty), ty)
+                        bin(o, coerce_ctx(l, ty), coerce_ctx(r, ty), ty)
                     }
                     B::Shl | B::LShr | B::AShr => {
                         let o = match op {
@@ -3937,7 +4816,7 @@ impl<'a> Lowerer<'a> {
                             _ => BinOp::AShr,
                         };
                         let rt = r.ty();
-                        bin(o, coerce(l, ty), coerce(r, Ty::unsigned(rt.w)), ty)
+                        bin(o, coerce_ctx(l, ty), coerce(r, Ty::unsigned(rt.w)), ty)
                     }
                     B::Eq
                     | B::Neq
@@ -3960,8 +4839,8 @@ impl<'a> Lowerer<'a> {
                             B::Gt => BinOp::Gt,
                             _ => BinOp::Ge,
                         };
-                        let mut lhs_e = coerce(l, ct);
-                        let mut rhs_e = coerce(r, ct);
+                        let mut lhs_e = coerce_ctx(l, ct);
+                        let mut rhs_e = coerce_ctx(r, ct);
                         if matches!(op, B::WildEq | B::WildNeq) {
                             (lhs_e, rhs_e) =
                                 apply_wild_care_mask(lhs_e, rhs_e, a.get(*rhs).cval.as_ref(), ct);
@@ -3973,10 +4852,7 @@ impl<'a> Lowerer<'a> {
                     B::LogOr => coerce(bin(BinOp::LogOr, truth(l), truth(r), Ty::BIT), ty),
                     B::LogImp => coerce(bin(BinOp::LogOr, lnot(truth(l)), truth(r), Ty::BIT), ty),
                     B::LogEqv => coerce(bin(BinOp::Eq, truth(l), truth(r), Ty::BIT), ty),
-                    B::Pow => {
-                        self.err(loc, "'**' with a non-constant operand is not supported");
-                        return None;
-                    }
+                    B::Pow => bin(BinOp::Pow, coerce_ctx(l, ty), r, ty),
                 })
             }
             ExprKind::Cond {
@@ -4003,8 +4879,8 @@ impl<'a> Lowerer<'a> {
                             let v = self.conv(a, *i, ctx)?;
                             let ct = Ty::new(x.ty().w.max(v.ty().w), x.ty().s && v.ty().s);
                             let (lhs_e, rhs_e) = apply_wild_care_mask(
-                                coerce(x.clone(), ct),
-                                coerce(v, ct),
+                                coerce_ctx(x.clone(), ct),
+                                coerce_ctx(v, ct),
                                 a.get(*i).cval.as_ref(),
                                 ct,
                             );
@@ -4019,8 +4895,18 @@ impl<'a> Lowerer<'a> {
                             );
                             bin(
                                 BinOp::LogAnd,
-                                bin(BinOp::Ge, coerce(x.clone(), ct), coerce(l, ct), Ty::BIT),
-                                bin(BinOp::Le, coerce(x.clone(), ct), coerce(h, ct), Ty::BIT),
+                                bin(
+                                    BinOp::Ge,
+                                    coerce_ctx(x.clone(), ct),
+                                    coerce_ctx(l, ct),
+                                    Ty::BIT,
+                                ),
+                                bin(
+                                    BinOp::Le,
+                                    coerce_ctx(x.clone(), ct),
+                                    coerce_ctx(h, ct),
+                                    Ty::BIT,
+                                ),
                                 Ty::BIT,
                             )
                         }
@@ -4082,9 +4968,16 @@ impl<'a> Lowerer<'a> {
                     ty,
                 ))
             }
-            ExprKind::Member { .. } => {
-                self.err(loc, "unpacked struct members are not supported");
-                None
+            ExprKind::Member {
+                packed_slice: None, ..
+            } => {
+                let base = self.resolve_unpacked_leaf(a, id, ctx, false)?;
+                let e = match base {
+                    LvBase::Sig { name, ty: sty } => Expr::Sig { name, ty: sty },
+                    LvBase::Local { name, ty: lty } => Expr::Local { name, ty: lty },
+                    LvBase::Elem { name, idx, ty: ety } => Expr::Elem { name, idx, ty: ety },
+                };
+                Some(coerce(e, ty))
             }
             ExprKind::BitSelect {
                 base,

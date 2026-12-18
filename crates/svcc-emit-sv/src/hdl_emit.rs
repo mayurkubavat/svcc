@@ -1050,6 +1050,21 @@ impl<'a> Em<'a> {
                     _ => format!("{{{a} >> {b}}}"),
                 }
             }
+            BinOp::Pow => {
+                let a = self.fit(lhs, ty);
+                let b = self.ex(rhs);
+                let a_s = if ty.s {
+                    format!("$signed({a})")
+                } else {
+                    a
+                };
+                let b_s = if rhs.ty().s {
+                    format!("$signed({b})")
+                } else {
+                    b
+                };
+                format!("{{{a_s} ** {b_s}}}")
+            }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let ot = lhs.ty();
                 let a = self.ex(lhs);
