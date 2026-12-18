@@ -18,10 +18,10 @@ use std::time::Instant;
 use svcc_ir::{
     BinKind, ClassDecl, ClockingDecl, ConstraintBlock, CovBin, CovergroupDecl, CoverpointDecl,
     CrossDecl, CrvArena, DpiDecl, EnumDecl, FieldDecl, FieldOps, Frontend, FrontendMetrics,
-    InterfaceDecl, IrModule, IrType, JoinKind, MacroCallProvenance, MethodDecl, OwnershipMode,
-    PackageFuncDecl, PhaseKind, Provenance, RalFieldMeta, RalMapSpec, RalRegInstance, ScalarKind,
-    SchedOp, SourceLang, StructDecl, StructFieldDecl, SubComponentDecl, SvaPropertyDecl, SvccError,
-    TlmConnection, TlmPortDecl, TlmPortKind, UvmRole,
+    InterfaceDecl, IrModule, IrType, JoinKind, MacroCallProvenance, MethodDecl, NettypeDecl,
+    OwnershipMode, PackageFuncDecl, PhaseKind, Provenance, RalFieldMeta, RalMapSpec,
+    RalRegInstance, ScalarKind, SchedOp, SourceLang, StructDecl, StructFieldDecl, SubComponentDecl,
+    SvaPropertyDecl, SvccError, TlmConnection, TlmPortDecl, TlmPortKind, UvmRole,
 };
 use svcc_svlang::edition::EditionPolicy;
 use svcc_svlang::model::extract_ral_blocks;
@@ -157,6 +157,7 @@ impl Frontend for SvFrontend {
                 &mut cst_pkg_funcs,
                 &mut module.enums,
                 &mut module.structs,
+                &mut module.nettypes,
                 &mut module.dpi_decls,
                 &mut module.clockings,
                 &mut named_sva_props,
@@ -172,6 +173,8 @@ impl Frontend for SvFrontend {
             .iter()
             .map(|e| (e.name.clone(), e.width))
             .collect();
+        let nettype_names: HashSet<String> =
+            module.nettypes.iter().map(|n| n.name.clone()).collect();
         let struct_names: HashSet<String> = module.structs.iter().map(|s| s.name.clone()).collect();
         let struct_widths: HashMap<String, u32> = module
             .structs
@@ -660,6 +663,28 @@ impl Frontend for SvFrontend {
             validate_duplicate_default_clockings(trees)?;
         }
 
+        // Resolve any ClassRef fields/signals whose type name matches a declared real `nettype`.
+        if !nettype_names.is_empty() {
+            for st in &mut module.structs {
+                for f in &mut st.fields {
+                    rewrite_nettype_to_real(&mut f.ty, &nettype_names);
+                }
+            }
+            for iface in &mut module.interfaces {
+                for (_, pty) in &mut iface.ports {
+                    rewrite_nettype_to_real(pty, &nettype_names);
+                }
+                for sig in &mut iface.signals {
+                    rewrite_nettype_to_real(&mut sig.ty, &nettype_names);
+                }
+            }
+            for cls in &mut module.classes {
+                for f in &mut cls.fields {
+                    rewrite_nettype_to_real(&mut f.ty, &nettype_names);
+                }
+            }
+        }
+
         let lower_us = t_lower.elapsed().as_micros() as u64;
         let metrics = FrontendMetrics {
             frontend: self.name().to_string(),
@@ -713,6 +738,7 @@ fn collect_top_cst_items<'a>(
     cst_pkg_funcs: &mut Vec<(String, &'a Tree, NodeId)>,
     enums: &mut Vec<EnumDecl>,
     structs: &mut Vec<StructDecl>,
+    nettypes: &mut Vec<NettypeDecl>,
     dpi_decls: &mut Vec<DpiDecl>,
     clockings: &mut Vec<ClockingDecl>,
     named_props: &mut HashMap<String, String>,
@@ -737,6 +763,7 @@ fn collect_top_cst_items<'a>(
                     cst_pkg_funcs,
                     enums,
                     structs,
+                    nettypes,
                     dpi_decls,
                     clockings,
                     named_props,
@@ -753,6 +780,7 @@ fn collect_top_cst_items<'a>(
                 if matches!(
                     tree.kind(ch),
                     SyntaxKind::TypedefDecl
+                        | SyntaxKind::NetTypeDecl
                         | SyntaxKind::ClockingDecl
                         | SyntaxKind::PropertyDecl
                         | SyntaxKind::ConcurrentAssert
@@ -767,6 +795,7 @@ fn collect_top_cst_items<'a>(
                         cst_pkg_funcs,
                         enums,
                         structs,
+                        nettypes,
                         dpi_decls,
                         clockings,
                         named_props,
@@ -800,6 +829,7 @@ fn collect_top_cst_items<'a>(
                     cst_pkg_funcs,
                     enums,
                     structs,
+                    nettypes,
                     dpi_decls,
                     clockings,
                     named_props,
@@ -819,8 +849,14 @@ fn collect_top_cst_items<'a>(
             let raw = tree.text(node);
             if let Some(en) = parse_typedef_enum(&raw) {
                 enums.push(en);
-            } else if let Some(st) = parse_typedef_struct(&raw) {
+            } else if let Some(st) = parse_typedef_struct(&raw, enums, structs, nettypes) {
                 structs.push(st);
+            }
+        }
+        SyntaxKind::NetTypeDecl => {
+            let raw = tree.text(node);
+            if let Some(nt) = parse_nettype_decl(&raw) {
+                nettypes.push(nt);
             }
         }
         SyntaxKind::DpiImport | SyntaxKind::DpiExport => {
@@ -862,6 +898,7 @@ fn collect_top_cst_items<'a>(
                     cst_pkg_funcs,
                     enums,
                     structs,
+                    nettypes,
                     dpi_decls,
                     clockings,
                     named_props,
@@ -937,8 +974,18 @@ fn extract_package_func_from_cst(
                     .unwrap_or(p.trim())
                     .trim();
                 let mut toks: Vec<&str> = pt.split_whitespace().collect();
-                if let Some(pname) = toks.pop() {
-                    let pty = sv_method_type_to_cpp(&toks.join(" "));
+                if let Some(raw_pname) = toks.pop() {
+                    let (pname, is_dyn_arr) = if let Some(base) = raw_pname.strip_suffix("[]") {
+                        (base, true)
+                    } else {
+                        (raw_pname, false)
+                    };
+                    let base_pty = sv_method_type_to_cpp(&toks.join(" "));
+                    let pty = if is_dyn_arr {
+                        format!("const std::vector<{base_pty}>&")
+                    } else {
+                        base_pty
+                    };
                     params.push((pty, pname.to_string()));
                 }
             }
@@ -1077,7 +1124,64 @@ fn extract_interface_from_cst(
     })
 }
 
-fn parse_typedef_struct(raw: &str) -> Option<StructDecl> {
+fn rewrite_nettype_to_real(ty: &mut IrType, nettype_names: &HashSet<String>) {
+    match &mut ty.kind {
+        ScalarKind::ClassRef(name) if nettype_names.contains(name) => {
+            ty.kind = ScalarKind::Real;
+            ty.width = 64;
+            ty.signed = true;
+            ty.is_four_state = false;
+        }
+        ScalarKind::DynamicArray(inner)
+        | ScalarKind::Queue(inner)
+        | ScalarKind::FixedArray { elem: inner, .. } => {
+            rewrite_nettype_to_real(inner, nettype_names);
+        }
+        ScalarKind::AssocArray { key, val } => {
+            rewrite_nettype_to_real(key, nettype_names);
+            rewrite_nettype_to_real(val, nettype_names);
+        }
+        _ => {}
+    }
+}
+
+/// Parses IEEE 1800-2023 §6.6.7 `nettype <data_type> <name> [with <resolve_func>];`.
+fn parse_nettype_decl(raw: &str) -> Option<NettypeDecl> {
+    let s = raw.trim().trim_end_matches(';').trim();
+    let rest = s.strip_prefix("nettype")?.trim();
+    let (before_with, resolve_func) = if let Some((lhs, rhs)) = rest.split_once(" with ") {
+        let fn_name = rhs.trim().rsplit("::").next().unwrap_or(rhs.trim()).trim();
+        (
+            lhs.trim(),
+            if fn_name.is_empty() {
+                None
+            } else {
+                Some(fn_name.to_string())
+            },
+        )
+    } else {
+        (rest, None)
+    };
+    let mut toks = before_with.rsplitn(2, char::is_whitespace);
+    let name = toks.next()?.trim().to_string();
+    let dt_s = toks.next()?.trim();
+    if name.is_empty() || dt_s.is_empty() {
+        return None;
+    }
+    let data_type = parse_sv_property_type(dt_s, &HashMap::new());
+    Some(NettypeDecl {
+        name,
+        data_type,
+        resolve_func,
+    })
+}
+
+fn parse_typedef_struct(
+    raw: &str,
+    enums: &[EnumDecl],
+    existing_structs: &[StructDecl],
+    nettypes: &[NettypeDecl],
+) -> Option<StructDecl> {
     if !raw.contains("struct") {
         return None;
     }
@@ -1093,7 +1197,16 @@ fn parse_typedef_struct(raw: &str) -> Option<StructDecl> {
     if name.is_empty() {
         return None;
     }
-    let empty_enums = HashMap::new();
+    let enum_widths: HashMap<String, u32> = enums.iter().map(|e| (e.name.clone(), e.width)).collect();
+    let struct_names: HashSet<String> = existing_structs.iter().map(|s| s.name.clone()).collect();
+    let struct_widths: HashMap<String, u32> = existing_structs
+        .iter()
+        .map(|s| {
+            let total: u32 = s.fields.iter().map(|f| f.ty.width.max(1)).sum();
+            (s.name.clone(), total.max(1))
+        })
+        .collect();
+    let nettype_names: HashSet<String> = nettypes.iter().map(|n| n.name.clone()).collect();
     let mut fields = Vec::new();
     for stmt in raw[lb + 1..rb].split(';') {
         let s = stmt.trim();
@@ -1104,13 +1217,42 @@ fn parse_typedef_struct(raw: &str) -> Option<StructDecl> {
             Some((l, r)) => (l.trim(), Some(sv_default_to_cpp(r.trim()))),
             None => (s, None),
         };
-        let mut toks = decl_part.rsplitn(2, char::is_whitespace);
+        // Split trailing unpacked array dimension if present, e.g. `logic [7:0] lanes [0:3]`
+        let (decl_no_dim, unpacked_dim) = if decl_part.ends_with(']') {
+            if let Some(lb_u) = decl_part.rfind('[') {
+                let before = decl_part[..lb_u].trim();
+                // Only treat as unpacked dim if there is a field name before `[`
+                if before
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    (before, Some(decl_part[lb_u..].trim()))
+                } else {
+                    (decl_part, None)
+                }
+            } else {
+                (decl_part, None)
+            }
+        } else {
+            (decl_part, None)
+        };
+        let mut toks = decl_no_dim.rsplitn(2, char::is_whitespace);
         let fname = toks.next()?.trim().to_string();
         let fty_s = toks.next()?.trim();
         if fname.is_empty() || fty_s.is_empty() {
             continue;
         }
-        let ty = parse_sv_property_type(fty_s, &empty_enums);
+        let mut ty = parse_sv_property_type_with_structs(
+            fty_s,
+            &enum_widths,
+            &struct_names,
+            &struct_widths,
+        );
+        rewrite_nettype_to_real(&mut ty, &nettype_names);
+        if let Some(dim_s) = unpacked_dim {
+            ty = wrap_sv_aggregate_dim(ty, dim_s, &enum_widths, &struct_names);
+        }
         fields.push(StructFieldDecl {
             name: fname,
             ty,
@@ -1124,10 +1266,115 @@ fn parse_typedef_struct(raw: &str) -> Option<StructDecl> {
     })
 }
 
+fn sv_four_state_lit_to_cpp(t: &str) -> Option<String> {
+    let s = t.trim();
+    if s == "'x" || s == "'X" {
+        return Some("sc_dt::SC_LOGIC_X".into());
+    }
+    if s == "'z" || s == "'Z" {
+        return Some("sc_dt::SC_LOGIC_Z".into());
+    }
+    let (w_s, rest) = s.split_once('\'')?;
+    let w: u32 = w_s.trim().parse().ok()?;
+    if w == 0 {
+        return None;
+    }
+    let r = rest.trim();
+    let r_no_s = r
+        .strip_prefix('s')
+        .or_else(|| r.strip_prefix('S'))
+        .unwrap_or(r);
+    let (radix, digits) = if let Some(d) = r_no_s
+        .strip_prefix('b')
+        .or_else(|| r_no_s.strip_prefix('B'))
+    {
+        (2u32, d)
+    } else if let Some(d) = r_no_s
+        .strip_prefix('h')
+        .or_else(|| r_no_s.strip_prefix('H'))
+    {
+        (16u32, d)
+    } else {
+        let d = r_no_s
+            .strip_prefix('o')
+            .or_else(|| r_no_s.strip_prefix('O'))?;
+        (8u32, d)
+    };
+    let clean: String = digits.chars().filter(|&c| c != '_').collect();
+    if !clean
+        .chars()
+        .any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?'))
+    {
+        return None;
+    }
+    let mut bits = String::new();
+    match radix {
+        2 => {
+            for c in clean.chars() {
+                match c {
+                    '0' => bits.push('0'),
+                    '1' => bits.push('1'),
+                    'x' | 'X' => bits.push('X'),
+                    'z' | 'Z' | '?' => bits.push('Z'),
+                    _ => return None,
+                }
+            }
+        }
+        16 => {
+            for c in clean.chars() {
+                let nib = match c {
+                    '0'..='9' => format!("{:04b}", (c as u8) - b'0'),
+                    'a'..='f' => format!("{:04b}", 10 + (c as u8) - b'a'),
+                    'A'..='F' => format!("{:04b}", 10 + (c as u8) - b'A'),
+                    'x' | 'X' => "XXXX".into(),
+                    'z' | 'Z' | '?' => "ZZZZ".into(),
+                    _ => return None,
+                };
+                bits.push_str(&nib);
+            }
+        }
+        8 => {
+            for c in clean.chars() {
+                let oct = match c {
+                    '0'..='7' => format!("{:03b}", (c as u8) - b'0'),
+                    'x' | 'X' => "XXX".into(),
+                    'z' | 'Z' | '?' => "ZZZ".into(),
+                    _ => return None,
+                };
+                bits.push_str(&oct);
+            }
+        }
+        _ => return None,
+    }
+    let w_usize = w as usize;
+    let padded = if bits.len() > w_usize {
+        bits[bits.len() - w_usize..].to_string()
+    } else if bits.len() < w_usize {
+        // IEEE 1800-2023 §5.7.1: left-extend X/Z when MSB is X/Z, else 0.
+        let ext = match bits.chars().next() {
+            Some('X') => 'X',
+            Some('Z') => 'Z',
+            _ => '0',
+        };
+        let mut s_pad = String::with_capacity(w_usize);
+        for _ in 0..(w_usize - bits.len()) {
+            s_pad.push(ext);
+        }
+        s_pad.push_str(&bits);
+        s_pad
+    } else {
+        bits
+    };
+    Some(format!("sc_dt::sc_lv<{w}>(\"{padded}\")"))
+}
+
 fn sv_default_to_cpp(raw: &str) -> String {
     let t = raw.trim();
     if t.starts_with('"') && t.ends_with('"') {
         return t.to_string();
+    }
+    if let Some(lv4) = sv_four_state_lit_to_cpp(t) {
+        return lv4;
     }
     if let Ok((val, _w, signed)) = crv_parser::parse_sv_literal(t) {
         if signed {
@@ -1224,7 +1471,8 @@ fn parse_dpi_decl(raw: &str, is_export: bool) -> Option<DpiDecl> {
 fn sv_method_type_to_cpp(sv_ty: &str) -> String {
     match sv_ty.trim() {
         "string" => "std::string".into(),
-        "shortreal" => "double".into(),
+        "shortreal" | "wreal" | "wreal1driver" | "wreal4state" | "wrealavg" | "wrealsum"
+        | "wrealmin" | "wrealmax" => "double".into(),
         other => sv_simple_type_to_cpp(other),
     }
 }
@@ -2157,6 +2405,33 @@ fn lower_single_stmt(
                         });
                     }
                 }
+            } else if let Some(rest) = trimmed.strip_prefix("foreach") {
+                if let (Some(lp), Some(rp)) = (rest.find('('), rest.find(')')) {
+                    let hdr = rest[lp + 1..rp].trim();
+                    if let (Some(lb), Some(rb)) = (hdr.find('['), hdr.rfind(']')) {
+                        let array = hdr[..lb].trim().to_string();
+                        let index_var = hdr[lb + 1..rb].trim().to_string();
+                        if !array.is_empty() && !index_var.is_empty() {
+                            let mut body = Vec::new();
+                            for ch in tree.children(stmt) {
+                                lower_single_stmt(
+                                    tree,
+                                    ch,
+                                    clocking_names,
+                                    enum_widths,
+                                    struct_names,
+                                    struct_widths,
+                                    &mut body,
+                                );
+                            }
+                            out.push(SchedOp::ForEach {
+                                array,
+                                index_var,
+                                body,
+                            });
+                        }
+                    }
+                }
             }
         }
         SyntaxKind::ReturnStmt => {
@@ -2529,7 +2804,18 @@ fn parse_sv_property_type_with_structs(
             is_four_state: false,
         };
     }
-    if t == "real" || t == "shortreal" {
+    if matches!(
+        t,
+        "real"
+            | "shortreal"
+            | "wreal"
+            | "wreal1driver"
+            | "wreal4state"
+            | "wrealavg"
+            | "wrealsum"
+            | "wrealmin"
+            | "wrealmax"
+    ) {
         return IrType {
             kind: ScalarKind::Real,
             width: 64,

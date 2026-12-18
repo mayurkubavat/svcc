@@ -133,6 +133,14 @@ pub struct StructDecl {
     pub fields: Vec<StructFieldDecl>,
 }
 
+/// IEEE 1800-2023 §6.6.7 user-defined nettype (`nettype real wreal_avg with resolve_fn;`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NettypeDecl {
+    pub name: String,
+    pub data_type: IrType,
+    pub resolve_func: Option<String>,
+}
+
 /// DPI-C import/export declaration (`import "DPI-C"` / `export "DPI-C"` <-> `extern "C"`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DpiDecl {
@@ -794,6 +802,11 @@ pub enum SchedOp {
         count_expr: String,
         body: Vec<SchedOp>,
     },
+    ForEach {
+        array: String,
+        index_var: String,
+        body: Vec<SchedOp>,
+    },
     LocalDecl {
         ty: IrType,
         name: String,
@@ -841,6 +854,8 @@ pub struct IrModule {
     pub enums: Vec<EnumDecl>,
     #[serde(default)]
     pub structs: Vec<StructDecl>,
+    #[serde(default)]
+    pub nettypes: Vec<NettypeDecl>,
     #[serde(default)]
     pub dpi_decls: Vec<DpiDecl>,
     #[serde(default)]

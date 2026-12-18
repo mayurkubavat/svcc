@@ -78,6 +78,13 @@ inline void wait(const sc_event&) {}
 inline void wait(const sc_event_or_list&) {}
 inline void wait(const sc_event_and_list&) {}
 
+inline uint64_t sc_delta_count() { return 0ULL; }
+inline bool sc_start_of_simulation_invoked() { return true; }
+inline bool sc_pending_activity_at_current_time() { return false; }
+inline void sc_start() {}
+inline void sc_start(const sc_time&) {}
+inline void sc_start(double, sc_time_unit) {}
+
 template <typename Fn>
 inline void sc_spawn(Fn&& fn) {
   fn();
@@ -92,6 +99,34 @@ inline void sc_spawn(Fn&& fn) {
 #define SC_CTHREAD(func, edge) do { (void)&SC_CURRENT_USER_MODULE::func; (void)(edge); } while (0)
 
 namespace sc_dt {
+enum sc_logic_value_t {
+  Log_0 = 0,
+  Log_1 = 1,
+  Log_Z = 2,
+  Log_X = 3
+};
+
+struct sc_logic {
+  sc_logic_value_t v_ = Log_X;
+  constexpr sc_logic() = default;
+  constexpr sc_logic(sc_logic_value_t v) : v_(v) {}
+  constexpr explicit sc_logic(bool b) : v_(b ? Log_1 : Log_0) {}
+  constexpr explicit sc_logic(char c)
+      : v_(c == '0' ? Log_0 : (c == '1' ? Log_1 : ((c == 'z' || c == 'Z') ? Log_Z : Log_X))) {}
+  constexpr sc_logic_value_t value() const { return v_; }
+  constexpr bool is_01() const { return v_ == Log_0 || v_ == Log_1; }
+  constexpr char to_char() const {
+    return v_ == Log_0 ? '0' : (v_ == Log_1 ? '1' : (v_ == Log_Z ? 'Z' : 'X'));
+  }
+  constexpr bool operator==(const sc_logic& r) const { return v_ == r.v_; }
+  constexpr bool operator!=(const sc_logic& r) const { return v_ != r.v_; }
+};
+
+inline constexpr sc_logic SC_LOGIC_0{Log_0};
+inline constexpr sc_logic SC_LOGIC_1{Log_1};
+inline constexpr sc_logic SC_LOGIC_Z{Log_Z};
+inline constexpr sc_logic SC_LOGIC_X{Log_X};
+
 template <int W>
 struct sc_uint {
   uint64_t v_ = 0;
@@ -107,6 +142,7 @@ struct sc_uint {
   constexpr sc_uint() = default;
   constexpr sc_uint(uint64_t v) : v_(v) {}
   constexpr operator uint64_t() const { return v_; }
+  constexpr uint64_t to_uint64() const { return v_; }
   bit_ref operator[](unsigned idx) { return bit_ref{&v_, idx}; }
   bool operator[](unsigned idx) const { return ((v_ >> idx) & 1ULL) != 0ULL; }
 };
@@ -117,21 +153,78 @@ struct sc_int {
   constexpr sc_int() = default;
   constexpr sc_int(int64_t v) : v_(v) {}
   constexpr operator int64_t() const { return v_; }
+  constexpr uint64_t to_uint64() const { return static_cast<uint64_t>(v_); }
 };
 
 template <int W>
 struct sc_bv {
-  uint64_t v_ = 0;
+  static constexpr int kWords = (W + 63) / 64;
+  uint64_t words_[kWords]{};
   constexpr sc_bv() = default;
-  constexpr sc_bv(uint64_t v) : v_(v) {}
-  constexpr operator uint64_t() const { return v_; }
+  constexpr sc_bv(uint64_t v) { words_[0] = v; }
+  constexpr operator uint64_t() const { return words_[0]; }
+  constexpr uint64_t to_uint64() const { return words_[0]; }
+  sc_logic_value_t get_bit(int i) const {
+    return ((words_[i / 64] >> (i % 64)) & 1ULL) ? Log_1 : Log_0;
+  }
+  void set_bit(int i, sc_logic_value_t val) {
+    if (val == Log_1) words_[i / 64] |= (1ULL << (i % 64));
+    else words_[i / 64] &= ~(1ULL << (i % 64));
+  }
+  bool operator==(const sc_bv& rhs) const {
+    for (int i = 0; i < W; ++i) if (get_bit(i) != rhs.get_bit(i)) return false;
+    return true;
+  }
+  bool operator!=(const sc_bv& rhs) const { return !(*this == rhs); }
 };
 
 template <int W>
 struct sc_lv {
-  uint64_t v_ = 0;
+  static constexpr int kWords = (W + 63) / 64;
+  uint64_t aval_[kWords]{};
+  uint64_t bval_[kWords]{};
   constexpr sc_lv() = default;
-  constexpr sc_lv(uint64_t v) : v_(v) {}
-  constexpr operator uint64_t() const { return v_; }
+  constexpr sc_lv(uint64_t v) { aval_[0] = v; }
+  sc_lv(const char* s) {
+    if (!s) return;
+    size_t len = 0;
+    while (s[len] != '\0') ++len;
+    for (int i = 0; i < W; ++i) {
+      char c = (static_cast<size_t>(i) < len) ? s[len - 1 - static_cast<size_t>(i)] : '0';
+      set_bit(i, sc_logic(c).value());
+    }
+  }
+  constexpr operator uint64_t() const { return aval_[0] & ~bval_[0]; }
+  constexpr uint64_t to_uint64() const { return aval_[0] & ~bval_[0]; }
+  sc_logic_value_t get_bit(int i) const {
+    const uint64_t a = (aval_[i / 64] >> (i % 64)) & 1ULL;
+    const uint64_t b = (bval_[i / 64] >> (i % 64)) & 1ULL;
+    return static_cast<sc_logic_value_t>((b << 1U) | a);
+  }
+  void set_bit(int i, sc_logic_value_t val) {
+    const uint64_t bit = 1ULL << (i % 64);
+    const unsigned enc = static_cast<unsigned>(val);
+    if (enc & 1U) aval_[i / 64] |= bit; else aval_[i / 64] &= ~bit;
+    if (enc & 2U) bval_[i / 64] |= bit; else bval_[i / 64] &= ~bit;
+  }
+  bool is_01() const {
+    for (int i = 0; i < W; ++i) {
+      const auto b = get_bit(i);
+      if (b != Log_0 && b != Log_1) return false;
+    }
+    return true;
+  }
+  std::string to_string() const {
+    std::string s(static_cast<size_t>(W), '0');
+    for (int i = 0; i < W; ++i) {
+      s[static_cast<size_t>(W - 1 - i)] = sc_logic(get_bit(i)).to_char();
+    }
+    return s;
+  }
+  bool operator==(const sc_lv& rhs) const {
+    for (int i = 0; i < W; ++i) if (get_bit(i) != rhs.get_bit(i)) return false;
+    return true;
+  }
+  bool operator!=(const sc_lv& rhs) const { return !(*this == rhs); }
 };
 } // namespace sc_dt

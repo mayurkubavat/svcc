@@ -15,16 +15,32 @@ pub(crate) struct RuntimeNeeds {
     pub mem_io: bool,
     pub fmt_plusargs: bool,
     pub math: bool,
+    pub boundary_4state: bool,
+    pub boundary_rnm: bool,
+    pub boundary_struct: bool,
 }
 
-fn type_has_fixed_array(ty: &IrType) -> bool {
+fn scan_type(ty: &IrType, needs: &mut RuntimeNeeds) {
     match &ty.kind {
-        ScalarKind::FixedArray { .. } => true,
-        ScalarKind::DynamicArray(inner) | ScalarKind::Queue(inner) => type_has_fixed_array(inner),
-        ScalarKind::AssocArray { key, val } => {
-            type_has_fixed_array(key) || type_has_fixed_array(val)
+        ScalarKind::FixedArray { elem, .. } => {
+            needs.fixed_array = true;
+            scan_type(elem, needs);
         }
-        _ => false,
+        ScalarKind::DynamicArray(inner) | ScalarKind::Queue(inner) => scan_type(inner, needs),
+        ScalarKind::AssocArray { key, val } => {
+            scan_type(key, needs);
+            scan_type(val, needs);
+        }
+        ScalarKind::LogicVector => {
+            needs.boundary_4state = true;
+        }
+        ScalarKind::Real => {
+            needs.boundary_rnm = true;
+        }
+        ScalarKind::StructRef(_) => {
+            needs.boundary_struct = true;
+        }
+        _ => {}
     }
 }
 
@@ -45,6 +61,19 @@ fn scan_text(s: &str, needs: &mut RuntimeNeeds) {
         needs.fmt_plusargs = true;
     }
     for kw in [
+        "$realtobits",
+        "$bitstoreal",
+        "$shortrealtobits",
+        "$bitstoshortreal",
+        "$rtoi",
+        "$itor",
+    ] {
+        if s.contains(kw) {
+            needs.boundary_rnm = true;
+            break;
+        }
+    }
+    for kw in [
         "$clog2", "$ln", "$log10", "$exp", "$sqrt", "$pow", "$floor", "$ceil", "$sin", "$cos",
         "$tan", "$asin", "$acos", "$atan", "$atan2", "$hypot", "$sinh", "$cosh", "$tanh", "$asinh",
         "$acosh", "$atanh",
@@ -60,9 +89,7 @@ fn scan_ops(ops: &[SchedOp], needs: &mut RuntimeNeeds) {
     for op in ops {
         match op {
             SchedOp::LocalDecl { ty, init, .. } => {
-                if type_has_fixed_array(ty) {
-                    needs.fixed_array = true;
-                }
+                scan_type(ty, needs);
                 if let Some(iv) = init {
                     scan_text(iv, needs);
                 }
@@ -78,6 +105,9 @@ fn scan_ops(ops: &[SchedOp], needs: &mut RuntimeNeeds) {
             SchedOp::Repeat { body, .. } => scan_ops(body, needs),
             SchedOp::RepeatExpr { count_expr, body } => {
                 scan_text(count_expr, needs);
+                scan_ops(body, needs);
+            }
+            SchedOp::ForEach { body, .. } => {
                 scan_ops(body, needs);
             }
             SchedOp::If {
@@ -101,26 +131,30 @@ fn scan_ops(ops: &[SchedOp], needs: &mut RuntimeNeeds) {
 
 pub(crate) fn analyze_runtime_needs(module: &IrModule) -> RuntimeNeeds {
     let mut needs = RuntimeNeeds::default();
+    if !module.structs.is_empty() {
+        needs.boundary_struct = true;
+        needs.boundary_4state = true;
+    }
+    if !module.nettypes.is_empty() {
+        needs.boundary_rnm = true;
+    }
     for st in &module.structs {
         for f in &st.fields {
-            if type_has_fixed_array(&f.ty) {
-                needs.fixed_array = true;
-            }
+            scan_type(&f.ty, &mut needs);
         }
     }
     for pf in &module.package_funcs {
+        if pf.return_type == "double" || pf.params.iter().any(|(t, _)| t.contains("double")) {
+            needs.boundary_rnm = true;
+        }
         scan_ops(&pf.body_ops, &mut needs);
     }
     for iface in &module.interfaces {
         for (_, pty) in &iface.ports {
-            if type_has_fixed_array(pty) {
-                needs.fixed_array = true;
-            }
+            scan_type(pty, &mut needs);
         }
         for sig in &iface.signals {
-            if type_has_fixed_array(&sig.ty) {
-                needs.fixed_array = true;
-            }
+            scan_type(&sig.ty, &mut needs);
         }
         for m in &iface.methods {
             scan_ops(&m.body_ops, &mut needs);
@@ -128,9 +162,7 @@ pub(crate) fn analyze_runtime_needs(module: &IrModule) -> RuntimeNeeds {
     }
     for cls in &module.classes {
         for f in &cls.fields {
-            if type_has_fixed_array(&f.ty) {
-                needs.fixed_array = true;
-            }
+            scan_type(&f.ty, &mut needs);
         }
         for m in &cls.methods {
             scan_ops(&m.body_ops, &mut needs);
@@ -144,19 +176,47 @@ pub(crate) fn emit_runtime_includes(out: &mut String, needs: &RuntimeNeeds) {
         out.push_str("#include <cctype>\n");
         out.push_str("#include <fstream>\n");
     }
-    if needs.mem_io || needs.fmt_plusargs {
+    if needs.mem_io
+        || needs.fmt_plusargs
+        || needs.boundary_4state
+        || needs.boundary_struct
+        || needs.fixed_array
+    {
         out.push_str("#include <cstdlib>\n");
         out.push_str("#include <iomanip>\n");
         out.push_str("#include <type_traits>\n");
     }
-    if needs.fmt_plusargs || needs.math {
+    if needs.boundary_rnm || needs.boundary_struct {
+        out.push_str("#include <cstring>\n");
+    }
+    if needs.boundary_struct || needs.fixed_array {
+        out.push_str("#include <ostream>\n");
+    }
+    if needs.fmt_plusargs || needs.math || needs.boundary_rnm || needs.boundary_struct {
         out.push_str("#include <cmath>\n");
     }
 }
 
 pub(crate) fn emit_runtime_helpers(out: &mut String, needs: &RuntimeNeeds) {
-    if needs.mem_io || needs.fmt_plusargs {
+    if needs.mem_io
+        || needs.fmt_plusargs
+        || needs.boundary_4state
+        || needs.boundary_struct
+        || needs.fixed_array
+    {
         emit_bit_width_and_u64_traits(out);
+    }
+    if needs.boundary_4state || needs.boundary_struct || needs.fixed_array {
+        crate::boundary_helpers::emit_four_state_marshaling_helpers(out);
+    }
+    if needs.boundary_rnm || needs.boundary_struct {
+        crate::boundary_helpers::emit_rnm_real_boundary_helpers(out);
+    }
+    if needs.boundary_struct {
+        crate::boundary_helpers::emit_struct_marshaling_helpers(out);
+    }
+    if needs.boundary_4state || needs.boundary_rnm || needs.boundary_struct {
+        crate::boundary_helpers::emit_delta_cycle_sync_helpers(out);
     }
     if needs.fixed_array {
         emit_fixed_array_helper(out);
@@ -217,6 +277,8 @@ fn emit_fixed_array_helper(out: &mut String) {
            T& operator[](int64_t idx) { return data_[static_cast<size_t>(idx - kLo)]; }\n\
            const T& operator[](int64_t idx) const { return data_[static_cast<size_t>(idx - kLo)]; }\n\
            constexpr size_t size() const noexcept { return kSize; }\n\
+           bool operator==(const svcc_fixed_array& rhs) const { return data_ == rhs.data_; }\n\
+           bool operator!=(const svcc_fixed_array& rhs) const { return !(data_ == rhs.data_); }\n\
            std::string svcc_format_pattern() const {\n\
              std::ostringstream oss;\n\
              oss << \"'{\";\n\
@@ -229,6 +291,8 @@ fn emit_fixed_array_helper(out: &mut String) {
                  oss << '\"' << (*this)[cur] << '\"';\n\
                } else if constexpr (std::is_floating_point_v<T>) {\n\
                  oss << (*this)[cur];\n\
+               } else if constexpr (svcc_is_sc_lv<T>::value) {\n\
+                 oss << (*this)[cur].to_string();\n\
                } else {\n\
                  oss << static_cast<uint64_t>((*this)[cur]);\n\
                }\n\

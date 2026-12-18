@@ -4,6 +4,7 @@
 //! `clang++ -x c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only` to guarantee zero syntax,
 //! type, or unused-parameter warnings.
 
+pub mod boundary_helpers;
 pub mod hdl_emit;
 mod runtime_helpers;
 
@@ -14,8 +15,9 @@ use std::process::{Command, Stdio};
 use svcc_ir::{
     BackendEmitter, BinKind, ClassDecl, ClockingDecl, CovergroupDecl, CrvArena, CrvBinaryOp,
     CrvExpr, CrvUnaryOp, DistWeightKind, DpiDecl, EnumDecl, ExprId, FieldDecl, InsideElem,
-    InterfaceDecl, IrModule, IrType, JoinKind, PackageFuncDecl, PhaseKind, ScalarKind, SchedOp,
-    StructDecl, SvaPropertyDecl, SvccError, TargetCapabilities, TlmPortKind, UvmRole,
+    InterfaceDecl, IrModule, IrType, JoinKind, NettypeDecl, PackageFuncDecl, PhaseKind,
+    ScalarKind, SchedOp, StructDecl, SvaPropertyDecl, SvccError, TargetCapabilities, TlmPortKind,
+    UvmRole,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -187,13 +189,16 @@ impl BackendEmitter for ScEmitter {
             emit_sc_enum(&mut out, en);
         }
         for st in &module.structs {
-            emit_sc_struct(&mut out, st);
+            emit_sc_struct(&mut out, st, &module.structs);
         }
         if !module.dpi_decls.is_empty() {
             emit_sc_dpi_decls(&mut out, &module.dpi_decls);
         }
         for pf in &module.package_funcs {
             emit_sc_package_func(&mut out, pf, &module.enums);
+        }
+        for nt in &module.nettypes {
+            emit_sc_nettype(&mut out, nt);
         }
         for iface in &module.interfaces {
             emit_sc_interface(&mut out, iface, &module.enums);
@@ -297,15 +302,82 @@ fn emit_sc_clocking(out: &mut String, cb: &ClockingDecl) {
     out.push_str("};\n\n");
 }
 
-fn emit_sc_struct(out: &mut String, st: &StructDecl) {
+fn field_bit_width(ty: &IrType, all_structs: &[StructDecl]) -> u32 {
+    match &ty.kind {
+        ScalarKind::StructRef(sname) => all_structs
+            .iter()
+            .find(|s| s.name == *sname)
+            .map(|s| struct_total_bits(s, all_structs))
+            .unwrap_or_else(|| ty.width.max(1)),
+        _ => ty.width.max(1),
+    }
+}
+
+fn struct_total_bits(st: &StructDecl, all_structs: &[StructDecl]) -> u32 {
+    st.fields
+        .iter()
+        .map(|f| field_bit_width(&f.ty, all_structs))
+        .sum()
+}
+
+fn field_is_four_state(ty: &IrType, all_structs: &[StructDecl]) -> bool {
+    match &ty.kind {
+        ScalarKind::LogicVector => true,
+        ScalarKind::StructRef(sname) => all_structs
+            .iter()
+            .find(|s| s.name == *sname)
+            .is_some_and(|s| s.fields.iter().any(|f| field_is_four_state(&f.ty, all_structs))),
+        _ => ty.is_four_state,
+    }
+}
+
+fn emit_sc_nettype(out: &mut String, nt: &NettypeDecl) {
+    let cpp_ty = format_cpp_type(&nt.data_type);
+    let _ = writeln!(
+        out,
+        "// svcc:nettype {} type={} resolve={}",
+        nt.name,
+        cpp_ty,
+        nt.resolve_func.as_deref().unwrap_or("default")
+    );
+    let _ = writeln!(out, "using {} = {};", nt.name, cpp_ty);
+    if matches!(nt.data_type.kind, ScalarKind::Real) {
+        let resolver = nt
+            .resolve_func
+            .as_deref()
+            .unwrap_or("svcc_rnm_resolve_single");
+        let _ = writeln!(
+            out,
+            "using svcc_nettype_{} = svcc_rnm_net<&{}>;",
+            nt.name, resolver
+        );
+        let _ = writeln!(
+            out,
+            "using svcc_channel_{} = svcc_rnm_sc_channel<&{}>;",
+            nt.name, resolver
+        );
+    }
+    out.push('\n');
+}
+
+fn emit_sc_struct(out: &mut String, st: &StructDecl, all_structs: &[StructDecl]) {
     let _ = writeln!(out, "// svcc:struct {} packed={}", st.name, st.packed);
     let _ = writeln!(out, "struct {} {{", st.name);
-    let total_bits: u32 = st.fields.iter().map(|f| f.ty.width.max(1)).sum();
+    let total_bits: u32 = struct_total_bits(st, all_structs);
+    let has_four_state = st
+        .fields
+        .iter()
+        .any(|f| field_is_four_state(&f.ty, all_structs));
     if st.packed {
         let _ = writeln!(
             out,
             "  static constexpr uint32_t kBits = {}U;",
             total_bits.max(1)
+        );
+        let _ = writeln!(
+            out,
+            "  static constexpr bool kFourState = {};",
+            if has_four_state { "true" } else { "false" }
         );
     }
     for f in &st.fields {
@@ -316,38 +388,128 @@ fn emit_sc_struct(out: &mut String, st: &StructDecl) {
             let _ = writeln!(out, "  {} {}{{}};", cpp_ty, f.name);
         }
     }
+    if st.packed && total_bits > 0 {
+        let _ = writeln!(out, "  {}() = default;", st.name);
+        let _ = writeln!(out, "  {}(const {}&) = default;", st.name, st.name);
+        let _ = writeln!(out, "  {}& operator=(const {}&) = default;", st.name, st.name);
+        // Full 4-state bit-exact MSB-first pack/unpack (`sc_dt::sc_lv<kBits>`), any width.
+        let _ = writeln!(
+            out,
+            "  sc_dt::sc_lv<{total_bits}> pack_lv() const {{\n    sc_dt::sc_lv<{total_bits}> out;"
+        );
+        let mut shift_lv = total_bits;
+        for f in &st.fields {
+            let w = field_bit_width(&f.ty, all_structs);
+            shift_lv = shift_lv.saturating_sub(w);
+            let _ = writeln!(
+                out,
+                "    svcc_pack_field_lv<{total_bits}, {w}>(out, {shift_lv}, this->{});",
+                f.name
+            );
+        }
+        out.push_str("    return out;\n  }\n");
+        let _ = writeln!(
+            out,
+            "  void unpack_lv(const sc_dt::sc_lv<{total_bits}>& raw) {{"
+        );
+        let mut shift_ulv = total_bits;
+        for f in &st.fields {
+            let w = field_bit_width(&f.ty, all_structs);
+            shift_ulv = shift_ulv.saturating_sub(w);
+            let _ = writeln!(
+                out,
+                "    svcc_unpack_field_lv<{total_bits}, {w}>(raw, {shift_ulv}, this->{});",
+                f.name
+            );
+        }
+        out.push_str("  }\n");
+        // 2-state bit-exact MSB-first pack/unpack (`sc_dt::sc_bv<kBits>`), any width.
+        let _ = writeln!(
+            out,
+            "  sc_dt::sc_bv<{total_bits}> pack_bv() const {{\n    sc_dt::sc_bv<{total_bits}> out;"
+        );
+        let mut shift_bv = total_bits;
+        for f in &st.fields {
+            let w = field_bit_width(&f.ty, all_structs);
+            shift_bv = shift_bv.saturating_sub(w);
+            let _ = writeln!(
+                out,
+                "    svcc_pack_field_bv<{total_bits}, {w}>(out, {shift_bv}, this->{});",
+                f.name
+            );
+        }
+        out.push_str("    return out;\n  }\n");
+        let _ = writeln!(
+            out,
+            "  void unpack_bv(const sc_dt::sc_bv<{total_bits}>& raw) {{"
+        );
+        let mut shift_ubv = total_bits;
+        for f in &st.fields {
+            let w = field_bit_width(&f.ty, all_structs);
+            shift_ubv = shift_ubv.saturating_sub(w);
+            let _ = writeln!(
+                out,
+                "    svcc_unpack_field_bv<{total_bits}, {w}>(raw, {shift_ubv}, this->{});",
+                f.name
+            );
+        }
+        out.push_str("  }\n");
+        // Direct IEEE 1800 Annex H `svLogicVecVal` word marshaling preserving all 4 states.
+        let _ = writeln!(
+            out,
+            "  void to_sv_words(svcc_logic_vec_word* words) const {{\n    svcc_sc_lv_to_sv<{total_bits}>(this->pack_lv(), words);\n  }}"
+        );
+        let _ = writeln!(
+            out,
+            "  void from_sv_words(const svcc_logic_vec_word* words) {{\n    this->unpack_lv(svcc_sv_to_sc_lv<{total_bits}>(words));\n  }}"
+        );
+    }
     if st.packed && total_bits > 0 && total_bits <= 64 {
         out.push_str("  uint64_t pack_bits() const {\n    uint64_t v = 0ULL;\n");
         let mut shift = total_bits;
         for f in &st.fields {
-            let w = f.ty.width.max(1);
+            let w = field_bit_width(&f.ty, all_structs);
             shift = shift.saturating_sub(w);
             let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
             let _ = writeln!(
                 out,
-                "    v |= (static_cast<uint64_t>(this->{}) & 0x{:X}ULL) << {}U;",
+                "    v |= (svcc_field_to_u64(this->{}) & 0x{:X}ULL) << {}U;",
                 f.name, mask, shift
             );
         }
         out.push_str("    return v;\n  }\n");
         out.push_str("  operator uint64_t() const { return pack_bits(); }\n");
         let _ = writeln!(out, "  {}& operator=(uint64_t raw) {{", st.name);
-        let mut shift2 = total_bits;
-        for f in &st.fields {
-            let w = f.ty.width.max(1);
-            shift2 = shift2.saturating_sub(w);
-            let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
-            let _ = writeln!(
-                out,
-                "    this->{} = static_cast<{}>((raw >> {}U) & 0x{:X}ULL);",
-                f.name,
-                format_cpp_type(&f.ty),
-                shift2,
-                mask
-            );
-        }
+        let _ = writeln!(
+            out,
+            "    this->unpack_lv(svcc_dual_rail_to_sc_lv<{total_bits}>(raw, 0ULL));"
+        );
         out.push_str("    return *this;\n  }\n");
     }
+    // Structural equality (required for `sc_core::sc_signal<S>` and boundary assertions).
+    let _ = writeln!(out, "  bool operator==(const {}& rhs) const {{", st.name);
+    if st.fields.is_empty() {
+        out.push_str("    (void)rhs;\n    return true;\n");
+    } else {
+        let mut cmp_parts = Vec::with_capacity(st.fields.len());
+        for f in &st.fields {
+            if matches!(f.ty.kind, ScalarKind::Real) {
+                cmp_parts.push(format!(
+                    "(svcc_realtobits(this->{0}) == svcc_realtobits(rhs.{0}))",
+                    f.name
+                ));
+            } else {
+                cmp_parts.push(format!("(this->{0} == rhs.{0})", f.name));
+            }
+        }
+        let _ = writeln!(out, "    return {};", cmp_parts.join(" && "));
+    }
+    out.push_str("  }\n");
+    let _ = writeln!(
+        out,
+        "  bool operator!=(const {}& rhs) const {{ return !(*this == rhs); }}",
+        st.name
+    );
     out.push_str("  std::string svcc_format_pattern() const {\n    std::ostringstream oss;\n    oss << \"'{\";\n");
     for (fi, f) in st.fields.iter().enumerate() {
         if fi > 0 {
@@ -371,7 +533,14 @@ fn emit_sc_struct(out: &mut String, st: &StructDecl) {
             ScalarKind::Real => {
                 let _ = writeln!(out, "    oss << \"{}:\" << this->{};", f.name, f.name);
             }
-            ScalarKind::BitVector | ScalarKind::LogicVector | ScalarKind::Bool | ScalarKind::Enum(_) => {
+            ScalarKind::LogicVector => {
+                let _ = writeln!(
+                    out,
+                    "    if (this->{0}.is_01()) oss << \"{0}:\" << svcc_field_to_u64(this->{0}); else oss << \"{0}:\" << this->{0}.to_string();",
+                    f.name
+                );
+            }
+            ScalarKind::BitVector | ScalarKind::Bool | ScalarKind::Enum(_) => {
                 if f.ty.signed && matches!(f.ty.kind, ScalarKind::BitVector) {
                     let _ = writeln!(
                         out,
@@ -381,7 +550,7 @@ fn emit_sc_struct(out: &mut String, st: &StructDecl) {
                 } else {
                     let _ = writeln!(
                         out,
-                        "    oss << \"{}:\" << static_cast<uint64_t>(this->{});",
+                        "    oss << \"{}:\" << svcc_field_to_u64(this->{});",
                         f.name, f.name
                     );
                 }
@@ -392,6 +561,50 @@ fn emit_sc_struct(out: &mut String, st: &StructDecl) {
         }
     }
     out.push_str("    oss << \"}\";\n    return oss.str();\n  }\n");
+    let _ = writeln!(
+        out,
+        "  friend std::ostream& operator<<(std::ostream& os, const {}& v) {{\n    os << v.svcc_format_pattern();\n    return os;\n  }}",
+        st.name
+    );
+    out.push_str("#ifdef SYSTEMC_VERSION\n");
+    let _ = writeln!(
+        out,
+        "  friend void sc_trace(sc_core::sc_trace_file* tf, const {}& v, const std::string& name) {{\n    (void)tf; (void)v; (void)name;",
+        st.name
+    );
+    for f in &st.fields {
+        match &f.ty.kind {
+            ScalarKind::BitVector
+            | ScalarKind::LogicVector
+            | ScalarKind::Bool
+            | ScalarKind::Real
+            | ScalarKind::StructRef(_) => {
+                let _ = writeln!(
+                    out,
+                    "    sc_core::sc_trace(tf, v.{0}, name + \".{0}\");",
+                    f.name
+                );
+            }
+            ScalarKind::FixedArray { elem, .. }
+                if matches!(
+                    elem.kind,
+                    ScalarKind::BitVector
+                        | ScalarKind::LogicVector
+                        | ScalarKind::Bool
+                        | ScalarKind::Real
+                        | ScalarKind::StructRef(_)
+                ) =>
+            {
+                let _ = writeln!(
+                    out,
+                    "    for (size_t i = 0; i < v.{0}.size(); ++i) sc_core::sc_trace(tf, v.{0}.data_[i], name + \".{0}[\" + std::to_string(i) + \"]\");",
+                    f.name
+                );
+            }
+            _ => {}
+        }
+    }
+    out.push_str("  }\n#endif\n");
     out.push_str("};\n\n");
 }
 
@@ -906,6 +1119,16 @@ fn emit_sc_class(
             }
             out.push_str("  }\n");
         }
+    } else if base_cpp == "uvm::uvm_object" {
+        let _ = writeln!(
+            out,
+            "  explicit {}(const std::string& name = \"{}\") : {}(name) {{",
+            cls.name, cls.name, base_cpp
+        );
+        if cls.sv_signedness && cls.fields.iter().any(|f| f.is_rand) {
+            out.push_str("    crave::set_sv_signedness(true);\n");
+        }
+        out.push_str("  }\n");
     } else {
         let _ = writeln!(
             out,
@@ -1168,10 +1391,114 @@ fn parse_sv_sized_lit(tok: &str) -> Option<(u32, u64)> {
     Some((w, val))
 }
 
+fn sv_four_state_lit_to_cpp(tok: &str) -> Option<String> {
+    let s = tok.trim();
+    if s == "'x" || s == "'X" {
+        return Some("sc_dt::SC_LOGIC_X".into());
+    }
+    if s == "'z" || s == "'Z" {
+        return Some("sc_dt::SC_LOGIC_Z".into());
+    }
+    let (w_s, rest) = s.split_once('\'')?;
+    let w: u32 = w_s.trim().parse().ok()?;
+    if w == 0 {
+        return None;
+    }
+    let r = rest.trim();
+    let r_no_s = r
+        .strip_prefix('s')
+        .or_else(|| r.strip_prefix('S'))
+        .unwrap_or(r);
+    let (radix, digits) = if let Some(d) = r_no_s
+        .strip_prefix('b')
+        .or_else(|| r_no_s.strip_prefix('B'))
+    {
+        (2u32, d)
+    } else if let Some(d) = r_no_s
+        .strip_prefix('h')
+        .or_else(|| r_no_s.strip_prefix('H'))
+    {
+        (16u32, d)
+    } else {
+        let d = r_no_s
+            .strip_prefix('o')
+            .or_else(|| r_no_s.strip_prefix('O'))?;
+        (8u32, d)
+    };
+    let clean: String = digits.chars().filter(|&c| c != '_').collect();
+    if !clean
+        .chars()
+        .any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?'))
+    {
+        return None;
+    }
+    let mut bits = String::new();
+    match radix {
+        2 => {
+            for c in clean.chars() {
+                match c {
+                    '0' => bits.push('0'),
+                    '1' => bits.push('1'),
+                    'x' | 'X' => bits.push('X'),
+                    'z' | 'Z' | '?' => bits.push('Z'),
+                    _ => return None,
+                }
+            }
+        }
+        16 => {
+            for c in clean.chars() {
+                let nib = match c {
+                    '0'..='9' => format!("{:04b}", (c as u8) - b'0'),
+                    'a'..='f' => format!("{:04b}", 10 + (c as u8) - b'a'),
+                    'A'..='F' => format!("{:04b}", 10 + (c as u8) - b'A'),
+                    'x' | 'X' => "XXXX".into(),
+                    'z' | 'Z' | '?' => "ZZZZ".into(),
+                    _ => return None,
+                };
+                bits.push_str(&nib);
+            }
+        }
+        8 => {
+            for c in clean.chars() {
+                let oct = match c {
+                    '0'..='7' => format!("{:03b}", (c as u8) - b'0'),
+                    'x' | 'X' => "XXX".into(),
+                    'z' | 'Z' | '?' => "ZZZ".into(),
+                    _ => return None,
+                };
+                bits.push_str(&oct);
+            }
+        }
+        _ => return None,
+    }
+    let w_usize = w as usize;
+    let padded = if bits.len() > w_usize {
+        bits[bits.len() - w_usize..].to_string()
+    } else if bits.len() < w_usize {
+        let ext = match bits.chars().next() {
+            Some('X') => 'X',
+            Some('Z') => 'Z',
+            _ => '0',
+        };
+        let mut s_pad = String::with_capacity(w_usize);
+        for _ in 0..(w_usize - bits.len()) {
+            s_pad.push(ext);
+        }
+        s_pad.push_str(&bits);
+        s_pad
+    } else {
+        bits
+    };
+    Some(format!("sc_dt::sc_lv<{w}>(\"{padded}\")"))
+}
+
 fn sv_lit_to_cpp(tok: &str) -> Option<String> {
     let t = tok.trim();
     if t == "'0" {
         return Some("0ULL".into());
+    }
+    if let Some(lv4) = sv_four_state_lit_to_cpp(t) {
+        return Some(lv4);
     }
     let (w, val) = parse_sv_sized_lit(t)?;
     let suf = if w > 32 || val > u32::MAX as u64 {
@@ -1350,6 +1677,12 @@ fn map_sv_sysfunc_to_cpp(name: &str) -> Option<&'static str> {
         "$value$plusargs" => "svcc_value_plusargs",
         "$sformatf" => "svcc_sformatf",
         "$timeformat" => "svcc_timeformat",
+        "$realtobits" => "svcc_realtobits",
+        "$bitstoreal" => "svcc_bitstoreal",
+        "$shortrealtobits" => "svcc_shortrealtobits",
+        "$bitstoshortreal" => "svcc_bitstoshortreal",
+        "$rtoi" => "svcc_rtoi",
+        "$itor" => "svcc_itor",
         "$clog2" => "svcc_clog2",
         "$ln" => "std::log",
         "$log10" => "std::log10",
@@ -1525,6 +1858,28 @@ fn emit_sc_sched_ops_ctx(
                 let _ = writeln!(
                     out,
                     "{indent}for (uint32_t {iv} = 0; {iv} < static_cast<uint32_t>({cnt}); ++{iv}) {{"
+                );
+                emit_sc_sched_ops_ctx(
+                    out,
+                    body,
+                    fields,
+                    covergroups,
+                    enums,
+                    locals,
+                    &format!("{indent}  "),
+                    depth + 1,
+                );
+                let _ = writeln!(out, "{indent}}}");
+            }
+            SchedOp::ForEach {
+                array,
+                index_var,
+                body,
+            } => {
+                locals.push(index_var.clone());
+                let _ = writeln!(
+                    out,
+                    "{indent}for (size_t {index_var} = 0U; {index_var} < {array}.size(); ++{index_var}) {{"
                 );
                 emit_sc_sched_ops_ctx(
                     out,

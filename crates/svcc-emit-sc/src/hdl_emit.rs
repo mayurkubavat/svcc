@@ -192,6 +192,186 @@ fn verilator_port_ty(ty: Ty, scalar: bool) -> String {
     }
 }
 
+fn four_state_port_ty(ty: Ty, scalar: bool) -> String {
+    if scalar && ty == Ty::BIT {
+        "sc_dt::sc_logic".into()
+    } else {
+        format!("sc_dt::sc_lv<{}>", ty.w)
+    }
+}
+
+/// Emits companion `<top>_cosim_boundary` `SC_MODULE` wrappers exposing IEEE 1666-2023 4-state
+/// `sc_dt::sc_logic` / `sc_dt::sc_lv<W>` ports with explicit `svcc_input_has_xz` unknown
+/// detection and balanced single-delta input conversion (zero clock-vs-data delta skew).
+pub fn emit_four_state_cosim_bridge(design: &Design) -> String {
+    let mut out = String::new();
+    out.push_str("#include <array>\n#include <type_traits>\n");
+    crate::boundary_helpers::emit_four_state_marshaling_helpers(&mut out);
+    crate::boundary_helpers::emit_delta_cycle_sync_helpers(&mut out);
+    for top_name in &design.tops {
+        let Some(m) = design.module(top_name) else {
+            continue;
+        };
+        let dut_cls = class_cname(&m.name);
+        let bridge_cls = format!("{dut_cls}_cosim_boundary");
+        let _ = writeln!(
+            out,
+            "\n// 4-state IEEE 1666-2023 mixed-language boundary wrapper for `{dut_cls}`."
+        );
+        let _ = writeln!(out, "SC_MODULE({bridge_cls}) {{");
+        for p in &m.ports {
+            if !p.dims.is_empty() {
+                continue;
+            }
+            let pname = cname(&p.name);
+            let dir = match p.dir {
+                Dir::In => "sc_core::sc_in",
+                Dir::Out => "sc_core::sc_out",
+            };
+            let fty = four_state_port_ty(p.ty, p.scalar);
+            let _ = writeln!(out, "  {dir}<{fty}> {pname}{{\"{pname}\"}};");
+        }
+        let _ = writeln!(
+            out,
+            "  sc_core::sc_out<bool> svcc_input_has_xz{{\"svcc_input_has_xz\"}};"
+        );
+        let _ = writeln!(out, "\n  {dut_cls} dut;");
+        for p in &m.ports {
+            if !p.dims.is_empty() {
+                continue;
+            }
+            let pname = cname(&p.name);
+            let sty = decl_ty(p.ty, p.scalar);
+            let _ = writeln!(
+                out,
+                "  sc_core::sc_signal<{sty}> svcc_sig_{pname}{{\"svcc_sig_{pname}\"}};"
+            );
+        }
+        let _ = writeln!(out, "\n  void drive_in() {{");
+        let _ = writeln!(out, "    bool any_xz = false;");
+        for p in m
+            .ports
+            .iter()
+            .filter(|p| p.dir == Dir::In && p.dims.is_empty())
+        {
+            let pname = cname(&p.name);
+            let sty = decl_ty(p.ty, p.scalar);
+            if p.scalar && p.ty == Ty::BIT {
+                let _ = writeln!(out, "    {{");
+                let _ = writeln!(out, "      const sc_dt::sc_logic v = {pname}.read();");
+                let _ = writeln!(
+                    out,
+                    "      if (v != sc_dt::SC_LOGIC_0 && v != sc_dt::SC_LOGIC_1) any_xz = true;"
+                );
+                let _ = writeln!(
+                    out,
+                    "      svcc_sig_{pname}.write(v == sc_dt::SC_LOGIC_1);"
+                );
+                let _ = writeln!(out, "    }}");
+            } else if p.ty.w <= 64 {
+                let w = p.ty.w;
+                let _ = writeln!(out, "    {{");
+                let _ = writeln!(out, "      const sc_dt::sc_lv<{w}> v = {pname}.read();");
+                let _ = writeln!(
+                    out,
+                    "      if (svcc_sc_lv_has_xz<{w}>(v)) any_xz = true;"
+                );
+                let _ = writeln!(
+                    out,
+                    "      svcc_sig_{pname}.write({sty}(svcc_sc_lv_to_u64_safe<{w}>(v)));"
+                );
+                let _ = writeln!(out, "    }}");
+            } else {
+                let w = p.ty.w;
+                let _ = writeln!(out, "    {{");
+                let _ = writeln!(out, "      const sc_dt::sc_lv<{w}> v = {pname}.read();");
+                let _ = writeln!(
+                    out,
+                    "      if (svcc_sc_lv_has_xz<{w}>(v)) any_xz = true;"
+                );
+                let _ = writeln!(out, "      sc_dt::sc_biguint<{w}> tmp = 0;");
+                let _ = writeln!(
+                    out,
+                    "      for (int i = 0; i < {w}; ++i) tmp[i] = (v.get_bit(i) == sc_dt::Log_1);"
+                );
+                let _ = writeln!(out, "      svcc_sig_{pname}.write({sty}(tmp));");
+                let _ = writeln!(out, "    }}");
+            }
+        }
+        let _ = writeln!(out, "    svcc_input_has_xz.write(any_xz);");
+        let _ = writeln!(out, "  }}");
+
+        let _ = writeln!(out, "  void drive_out() {{");
+        for p in m
+            .ports
+            .iter()
+            .filter(|p| p.dir == Dir::Out && p.dims.is_empty())
+        {
+            let pname = cname(&p.name);
+            if p.scalar && p.ty == Ty::BIT {
+                let _ = writeln!(
+                    out,
+                    "    {pname}.write(svcc_sig_{pname}.read() ? sc_dt::SC_LOGIC_1 : sc_dt::SC_LOGIC_0);"
+                );
+            } else if p.ty.w <= 64 {
+                let w = p.ty.w;
+                let _ = writeln!(
+                    out,
+                    "    {pname}.write(svcc_dual_rail_to_sc_lv<{w}>(static_cast<uint64_t>(svcc_sig_{pname}.read().to_uint64()), 0ULL));"
+                );
+            } else {
+                let w = p.ty.w;
+                let _ = writeln!(out, "    {{");
+                let _ = writeln!(out, "      const auto r = svcc_sig_{pname}.read();");
+                let _ = writeln!(out, "      sc_dt::sc_lv<{w}> out_v;");
+                let _ = writeln!(
+                    out,
+                    "      for (int i = 0; i < {w}; ++i) out_v.set_bit(i, r[i].to_bool() ? sc_dt::Log_1 : sc_dt::Log_0);"
+                );
+                let _ = writeln!(out, "      {pname}.write(out_v);");
+                let _ = writeln!(out, "    }}");
+            }
+        }
+        let _ = writeln!(out, "  }}");
+
+        let _ = writeln!(out, "\n  SC_CTOR({bridge_cls}) : dut(\"dut\") {{");
+        for p in &m.ports {
+            if !p.dims.is_empty() {
+                continue;
+            }
+            let pname = cname(&p.name);
+            let _ = writeln!(out, "    dut.{pname}(svcc_sig_{pname});");
+        }
+        let in_ports: Vec<String> = m
+            .ports
+            .iter()
+            .filter(|p| p.dir == Dir::In && p.dims.is_empty())
+            .map(|p| cname(&p.name))
+            .collect();
+        if !in_ports.is_empty() {
+            let _ = writeln!(out, "    SC_METHOD(drive_in);");
+            for pn in &in_ports {
+                let _ = writeln!(out, "    sensitive << {pn};");
+            }
+        }
+        let out_ports: Vec<String> = m
+            .ports
+            .iter()
+            .filter(|p| p.dir == Dir::Out && p.dims.is_empty())
+            .map(|p| cname(&p.name))
+            .collect();
+        if !out_ports.is_empty() {
+            let _ = writeln!(out, "    SC_METHOD(drive_out);");
+            for pn in &out_ports {
+                let _ = writeln!(out, "    sensitive << svcc_sig_{pn};");
+            }
+        }
+        let _ = writeln!(out, "  }}");
+        let _ = writeln!(out, "}};");
+    }
+    out
+}
+
 /// Emits only the `SC_MODULE` definitions of `design` (no includes).
 pub fn emit_hdl_modules(out: &mut String, design: &Design) -> Result<(), SvccError> {
     let mut errs = Vec::new();

@@ -663,6 +663,15 @@ fn emit_sv_sched_ops(out: &mut String, ops: &[SchedOp], indent: &str) {
                 emit_sv_sched_ops(out, body, &format!("{indent}  "));
                 let _ = writeln!(out, "{indent}end");
             }
+            SchedOp::ForEach {
+                array,
+                index_var,
+                body,
+            } => {
+                let _ = writeln!(out, "{indent}foreach ({array}[{index_var}]) begin");
+                emit_sv_sched_ops(out, body, &format!("{indent}  "));
+                let _ = writeln!(out, "{indent}end");
+            }
             SchedOp::LocalDecl { ty, name, init } => {
                 let sv_ty = format_sv_type(ty);
                 if let Some(iv) = init {
