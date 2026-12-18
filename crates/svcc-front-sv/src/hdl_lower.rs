@@ -163,6 +163,7 @@ pub fn lower_elaborated(
         comb_deps: HashMap::new(),
         cg_variants: HashMap::new(),
         variant_why: HashMap::new(),
+        def_member_roots: HashMap::new(),
     };
     let mut tops = Vec::new();
     for &t in &design.tops {
@@ -332,6 +333,9 @@ struct Lowerer<'a> {
     cg_variants: HashMap<VariantKey, Option<(String, Option<String>)>>,
     /// Why a clock variant could not be made: (module, port) -> reason.
     variant_why: HashMap<(String, String), String>,
+    /// Per module definition node: leading identifier tokens of `MemberExpr`s in its body,
+    /// used to detect upward cross-hierarchy parameter/localparam references in `spec_by_key`.
+    def_member_roots: HashMap<(usize, NodeId), HashSet<String>>,
 }
 
 /// A clock variant of a module: (module, clock port, inverted, gated).
@@ -601,15 +605,92 @@ impl<'a> Lowerer<'a> {
     // Modules
     // ------------------------------------------------------------------
 
-    fn lower_instance(&mut self, id: InstanceId) -> Option<String> {
+    fn def_member_roots_of(&mut self, def_node: (usize, NodeId)) -> HashSet<String> {
+        if let Some(cached) = self.def_member_roots.get(&def_node) {
+            return cached.clone();
+        }
+        let mut roots = HashSet::new();
+        if let Some(tree) = self.trees.get(def_node.0) {
+            let mut stack = vec![def_node.1];
+            while let Some(n) = stack.pop() {
+                if tree.kind(n) == SyntaxKind::MemberExpr {
+                    let mut cur = tree.children(n).next();
+                    while let Some(c) = cur {
+                        match tree.kind(c) {
+                            SyntaxKind::NameExpr => {
+                                let raw_owned = tree.bare_text(c);
+                                let raw = raw_owned.trim();
+                                let clean = raw.strip_prefix('\\').unwrap_or(raw);
+                                if !clean.is_empty() {
+                                    roots.insert(clean.to_string());
+                                }
+                                break;
+                            }
+                            SyntaxKind::SelectExpr => {
+                                cur = tree.children(c).next();
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                for ch in tree.children(n) {
+                    stack.push(ch);
+                }
+            }
+        }
+        self.def_member_roots.insert(def_node, roots.clone());
+        roots
+    }
+
+    fn specialization_key(&mut self, id: InstanceId, child_modules: &[Option<String>]) -> String {
+        use std::fmt::Write as _;
         let inst = self.design.instance(id);
-        let key = format!(
+        let def_node = inst.def_node;
+        let mut key = format!(
             "{}|{:?}|{:?}",
             inst.definition, inst.params, inst.type_params
         );
-        if let Some(n) = self.spec_by_key.get(&key) {
-            return Some(n.clone());
+        // Include resolved symbol types and constant values (covers localparams, body parameters,
+        // generate-scoped localparams, and defparam-dependent widths/initializers).
+        key.push('|');
+        for &sid in &inst.symbols {
+            let sym = self.design.symbol(sid);
+            let _ = write!(key, "{}:{:?}:{:?};", sym.rel_path, sym.ty, sym.cval);
         }
+        // Include lowered child specializations so multi-level `defparam` overrides targeting
+        // descendants (or differing generate-block children) never alias parent modules.
+        key.push('|');
+        for (&cid, cm) in inst.children.iter().zip(child_modules) {
+            let child = self.design.instance(cid);
+            let _ = write!(key, "{}={:?};", child.rel_path, cm);
+        }
+        // If this module body has a `MemberExpr` naming an ancestor module or instance (e.g. an
+        // upward cross-hierarchy `localparam` read like `cluster.BIAS`), include that ancestor's
+        // resolved parameters in the specialization key.
+        if inst.parent.is_some() {
+            let roots = self.def_member_roots_of(def_node);
+            if !roots.is_empty() {
+                let mut cur = self.design.instance(id).parent;
+                while let Some(anc_id) = cur {
+                    let anc = self.design.instance(anc_id);
+                    if roots.contains(&anc.definition) || roots.contains(&anc.name) {
+                        let _ = write!(key, "|anc:{}={:?}:", anc.definition, anc.params);
+                        for &sid in &anc.symbols {
+                            let sym = self.design.symbol(sid);
+                            if matches!(sym.kind, SymbolKind::Param { .. }) {
+                                let _ = write!(key, "{}={:?},", sym.rel_path, sym.cval);
+                            }
+                        }
+                    }
+                    cur = anc.parent;
+                }
+            }
+        }
+        key
+    }
+
+    fn lower_instance(&mut self, id: InstanceId) -> Option<String> {
+        let inst = self.design.instance(id);
         if inst.is_interface || inst.is_checker || inst.is_blackbox_stub {
             self.err(
                 inst.loc,
@@ -620,10 +701,16 @@ impl<'a> Lowerer<'a> {
             );
             return None;
         }
-        // Children first, so modules come out in dependency order.
+        // Children first, so modules come out in dependency order and descendant
+        // parameter overrides (e.g. multi-level `defparam`) feed the specialization key.
         let mut child_modules = Vec::new();
         for &c in &inst.children {
             child_modules.push(self.lower_instance(c));
+        }
+
+        let key = self.specialization_key(id, &child_modules);
+        if let Some(n) = self.spec_by_key.get(&key) {
+            return Some(n.clone());
         }
 
         let mut name = sanitize(&inst.definition);
