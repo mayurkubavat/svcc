@@ -5,6 +5,7 @@
 //! type, or unused-parameter warnings.
 
 pub mod hdl_emit;
+mod runtime_helpers;
 
 use std::fmt::Write as FmtWrite;
 use std::io::Write as IoWrite;
@@ -120,6 +121,8 @@ impl BackendEmitter for ScEmitter {
         out.push_str("#include <sstream>\n");
         out.push_str("#include <string>\n");
         out.push_str("#include <vector>\n");
+        let runtime_needs = runtime_helpers::analyze_runtime_needs(module);
+        runtime_helpers::emit_runtime_includes(&mut out, &runtime_needs);
         out.push_str("#include <systemc>\n");
         let has_tlm2 = module.classes.iter().any(|c| {
             c.tlm_ports.iter().any(|p| {
@@ -178,6 +181,7 @@ impl BackendEmitter for ScEmitter {
         if has_randc {
             emit_svcc_randc_feistel_helper(&mut out);
         }
+        runtime_helpers::emit_runtime_helpers(&mut out, &runtime_needs);
 
         for en in &module.enums {
             emit_sc_enum(&mut out, en);
@@ -344,6 +348,50 @@ fn emit_sc_struct(out: &mut String, st: &StructDecl) {
         }
         out.push_str("    return *this;\n  }\n");
     }
+    out.push_str("  std::string svcc_format_pattern() const {\n    std::ostringstream oss;\n    oss << \"'{\";\n");
+    for (fi, f) in st.fields.iter().enumerate() {
+        if fi > 0 {
+            out.push_str("    oss << \", \";\n");
+        }
+        match &f.ty.kind {
+            ScalarKind::String => {
+                let _ = writeln!(
+                    out,
+                    "    oss << \"{}:\\\"\" << this->{} << \"\\\"\";",
+                    f.name, f.name
+                );
+            }
+            ScalarKind::StructRef(_) | ScalarKind::FixedArray { .. } => {
+                let _ = writeln!(
+                    out,
+                    "    oss << \"{}:\" << this->{}.svcc_format_pattern();",
+                    f.name, f.name
+                );
+            }
+            ScalarKind::Real => {
+                let _ = writeln!(out, "    oss << \"{}:\" << this->{};", f.name, f.name);
+            }
+            ScalarKind::BitVector | ScalarKind::LogicVector | ScalarKind::Bool | ScalarKind::Enum(_) => {
+                if f.ty.signed && matches!(f.ty.kind, ScalarKind::BitVector) {
+                    let _ = writeln!(
+                        out,
+                        "    oss << \"{}:\" << static_cast<int64_t>(this->{});",
+                        f.name, f.name
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    oss << \"{}:\" << static_cast<uint64_t>(this->{});",
+                        f.name, f.name
+                    );
+                }
+            }
+            _ => {
+                let _ = writeln!(out, "    oss << \"{}:...\";", f.name);
+            }
+        }
+    }
+    out.push_str("    oss << \"}\";\n    return oss.str();\n  }\n");
     out.push_str("};\n\n");
 }
 
@@ -647,7 +695,8 @@ fn emit_sc_class(
                 ScalarKind::StructRef(_)
                 | ScalarKind::DynamicArray(_)
                 | ScalarKind::Queue(_)
-                | ScalarKind::AssocArray { .. } => "{}",
+                | ScalarKind::AssocArray { .. }
+                | ScalarKind::FixedArray { .. } => "{}",
                 ScalarKind::ClassRef(_) | ScalarKind::VirtualInterface(_) => "nullptr",
                 _ => "0",
             };
@@ -1193,16 +1242,51 @@ fn sv_expr_to_cpp(raw: &str, fields: &[FieldDecl], enums: &[EnumDecl]) -> String
         }
     }
     // Replace bare enum variants (`KIND_B`) with `static_cast<uint32_t>(kind_e::KIND_B)`
-    // and replace SV literals inside call expressions (`make_word(KIND_B, tag)`).
+    // Replace bare enum variants (`KIND_B`) with `static_cast<uint32_t>(kind_e::KIND_B)`,
+    // translate IEEE 1800-2023 system functions, and preserve string literals verbatim.
     let mut out = String::with_capacity(t.len() + 16);
     let bytes = t.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if b.is_ascii_digit() || b == b'\'' {
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&t[start..i]);
+        } else if b == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let tok = &t[start..i];
+            if let Some(mapped) = map_sv_sysfunc_to_cpp(tok) {
+                out.push_str(mapped);
+            } else {
+                out.push_str(tok);
+            }
+        } else if b.is_ascii_digit() || b == b'\'' {
             let start = i;
             while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'\'' || bytes[i] == b'_')
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'\''
+                    || bytes[i] == b'_'
+                    || (bytes[i] == b'.'
+                        && i + 1 < bytes.len()
+                        && bytes[i + 1].is_ascii_digit()))
             {
                 i += 1;
             }
@@ -1254,6 +1338,65 @@ fn sv_expr_to_cpp(raw: &str, fields: &[FieldDecl], enums: &[EnumDecl]) -> String
         }
     }
     out
+}
+
+fn map_sv_sysfunc_to_cpp(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "$readmemh" => "svcc_readmemh",
+        "$readmemb" => "svcc_readmemb",
+        "$writememh" => "svcc_writememh",
+        "$writememb" => "svcc_writememb",
+        "$test$plusargs" => "svcc_test_plusargs",
+        "$value$plusargs" => "svcc_value_plusargs",
+        "$sformatf" => "svcc_sformatf",
+        "$timeformat" => "svcc_timeformat",
+        "$clog2" => "svcc_clog2",
+        "$ln" => "std::log",
+        "$log10" => "std::log10",
+        "$exp" => "std::exp",
+        "$sqrt" => "std::sqrt",
+        "$pow" => "std::pow",
+        "$floor" => "std::floor",
+        "$ceil" => "std::ceil",
+        "$sin" => "std::sin",
+        "$cos" => "std::cos",
+        "$tan" => "std::tan",
+        "$asin" => "std::asin",
+        "$acos" => "std::acos",
+        "$atan" => "std::atan",
+        "$atan2" => "std::atan2",
+        "$hypot" => "std::hypot",
+        "$sinh" => "std::sinh",
+        "$cosh" => "std::cosh",
+        "$tanh" => "std::tanh",
+        "$asinh" => "std::asinh",
+        "$acosh" => "std::acosh",
+        "$atanh" => "std::atanh",
+        _ => return None,
+    })
+}
+
+fn contains_outside_strings(s: &str, needle: char) -> bool {
+    let mut in_str = false;
+    let mut prev_esc = false;
+    for c in s.chars() {
+        if in_str {
+            if prev_esc {
+                prev_esc = false;
+            } else if c == '\\' {
+                prev_esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+        } else if c == needle {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1534,16 +1677,30 @@ fn emit_sc_sched_ops_ctx(
                 let rhs_cpp = sv_expr_to_cpp(rhs, fields, enums);
                 let rhs_unsafe = rhs_cpp.is_empty()
                     || rhs_cpp.contains("new")
-                    || rhs_cpp.contains('$')
-                    || rhs_cpp.contains('\'');
+                    || contains_outside_strings(&rhs_cpp, '$')
+                    || contains_outside_strings(&rhs_cpp, '\'');
                 if !rhs_unsafe {
-                    // 1. Dynamic bit-select or indexed part-select on a known field:
-                    //    `mask[idx] = 1'b1` or `vec64[8 +: 8] = 8'hAB`
+                    // 1. Array indexing, dynamic bit-select, or indexed part-select:
+                    //    `mem[idx] = val`, `mask[idx] = 1'b1`, or `vec64[8 +: 8] = 8'hAB`
                     if let (Some(lb), Some(rb)) = (lhs.find('['), lhs.rfind(']')) {
                         let base = lhs[..lb].trim();
                         let sel = lhs[lb + 1..rb].trim();
-                        let is_field = fields.iter().any(|f| !f.is_rand && f.name == base);
-                        if is_field {
+                        if let Some(f) = fields.iter().find(|f| !f.is_rand && f.name == base) {
+                            let is_container = matches!(
+                                f.ty.kind,
+                                ScalarKind::FixedArray { .. }
+                                    | ScalarKind::DynamicArray(_)
+                                    | ScalarKind::Queue(_)
+                                    | ScalarKind::AssocArray { .. }
+                            );
+                            if is_container {
+                                let idx_cpp = sv_expr_to_cpp(sel, fields, enums);
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}this->{base}[{idx_cpp}] = {rhs_cpp}; // svcc:assign {lhs} = {rhs}"
+                                );
+                                continue;
+                            }
                             if let Some((lo_s, w_s)) = sel.split_once("+:") {
                                 let lo = sv_expr_to_cpp(lo_s, fields, enums);
                                 let w = w_s.trim().parse::<u32>().unwrap_or(1);
@@ -1561,6 +1718,13 @@ fn emit_sc_sched_ops_ctx(
                                 );
                                 continue;
                             }
+                        } else if locals.iter().any(|l| l == base) && !sel.contains(':') {
+                            let idx_cpp = sv_expr_to_cpp(sel, fields, enums);
+                            let _ = writeln!(
+                                out,
+                                "{indent}{base}[{idx_cpp}] = {rhs_cpp}; // svcc:assign {lhs} = {rhs}"
+                            );
+                            continue;
                         }
                     }
                     // 2. Member write on a known struct field or virtual interface (`ps.hi`, `vif.rx_pkt.data0`)
@@ -1613,8 +1777,63 @@ fn emit_sc_sched_ops_ctx(
                 }
                 let _ = writeln!(out, "{indent}// svcc:assign {lhs} = {rhs}");
             }
+            SchedOp::If {
+                cond,
+                then_ops,
+                else_ops,
+            } => {
+                let cond_cpp = sv_expr_to_cpp(cond, fields, enums);
+                let _ = writeln!(out, "{indent}if ({cond_cpp}) {{");
+                emit_sc_sched_ops_ctx(
+                    out,
+                    then_ops,
+                    fields,
+                    covergroups,
+                    enums,
+                    locals,
+                    &format!("{indent}  "),
+                    depth + 1,
+                );
+                if else_ops.is_empty() {
+                    let _ = writeln!(out, "{indent}}}");
+                } else {
+                    let _ = writeln!(out, "{indent}}} else {{");
+                    emit_sc_sched_ops_ctx(
+                        out,
+                        else_ops,
+                        fields,
+                        covergroups,
+                        enums,
+                        locals,
+                        &format!("{indent}  "),
+                        depth + 1,
+                    );
+                    let _ = writeln!(out, "{indent}}}");
+                }
+            }
             SchedOp::Call { stmt } => {
                 let s = stmt.trim();
+                // 0. IEEE 1800-2023 memory I/O, `$timeformat`, and `void'($value$plusargs(...))` calls
+                let inner_void = s
+                    .strip_prefix("void'(")
+                    .and_then(|r| r.strip_suffix(')'))
+                    .map(str::trim);
+                let call_target = inner_void.unwrap_or(s);
+                if call_target.starts_with("$readmemh(")
+                    || call_target.starts_with("$readmemb(")
+                    || call_target.starts_with("$writememh(")
+                    || call_target.starts_with("$writememb(")
+                    || call_target.starts_with("$timeformat(")
+                    || call_target.starts_with("$value$plusargs(")
+                {
+                    let cpp_call = sv_expr_to_cpp(call_target, fields, enums);
+                    if inner_void.is_some() || call_target.starts_with("$value$plusargs(") {
+                        let _ = writeln!(out, "{indent}(void){cpp_call}; // svcc:call {stmt}");
+                    } else {
+                        let _ = writeln!(out, "{indent}{cpp_call}; // svcc:call {stmt}");
+                    }
+                    continue;
+                }
                 // 1. Class-embedded covergroup sample (`cg.sample()`)
                 if let Some(cg_name) = s.strip_suffix(".sample()") {
                     let cg_name = cg_name.trim();
@@ -1985,6 +2204,14 @@ pub fn format_cpp_type(ty: &IrType) -> String {
                 "std::map<{}, {}>",
                 format_cpp_type(key),
                 format_cpp_type(val)
+            )
+        }
+        ScalarKind::FixedArray { elem, left, right } => {
+            format!(
+                "svcc_fixed_array<{}, {}LL, {}LL>",
+                format_cpp_type(elem),
+                left,
+                right
             )
         }
         ScalarKind::Enum(_) => {

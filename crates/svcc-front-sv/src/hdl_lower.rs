@@ -3126,7 +3126,11 @@ impl<'a> Lowerer<'a> {
         // IEEE 1800-2023 §11.4.14: LHS streaming unpack `{>>{a, b}} = rhs;` / `{<<8{a, b}} = rhs;`
         let lhs_txt = self.trees[tree].bare_text(lhs_n);
         let lhs_trim = lhs_txt.trim_start();
-        if (lhs_trim.starts_with("{>>") || lhs_trim.starts_with("{<<")) && (op == "=" || op == "<=")
+        let is_stream_lhs = lhs_trim.strip_prefix('{').is_some_and(|rest| {
+            let r = rest.trim_start();
+            r.starts_with(">>") || r.starts_with("<<")
+        });
+        if is_stream_lhs && (op == "=" || op == "<=")
         {
             let Some(rn) = rhs_n else { return };
             let slhs = self.with_binder(ctx, &mut arena, |b| b.bind_streaming_lhs(tree, lhs_n));
@@ -4203,6 +4207,36 @@ impl<'a> Lowerer<'a> {
                 };
                 match (func, first) {
                     (SysFunc::CountOnes, Some(x)) => Some(coerce(count(x), ty)),
+                    (SysFunc::Clog2, Some(x)) => {
+                        let w = x.ty().w.max(1);
+                        let u_ty = Ty::unsigned(w);
+                        let xu = coerce(x, u_ty);
+                        let one_u = Expr::konst(u_ty, 1);
+                        let vm1 = bin(BinOp::Sub, xu.clone(), one_u.clone(), u_ty);
+                        let mut res = Expr::konst(Ty::INT, 0);
+                        for bit in 0..w {
+                            let b_expr = Expr::Slice {
+                                base: Box::new(vm1.clone()),
+                                lo: bit,
+                                lo_dyn: None,
+                                ty: Ty::BIT,
+                            };
+                            res = Expr::Cond {
+                                cond: Box::new(b_expr),
+                                then_e: Box::new(Expr::konst(Ty::INT, u64::from(bit + 1))),
+                                else_e: Box::new(res),
+                                ty: Ty::INT,
+                            };
+                        }
+                        let is_le1 = bin(BinOp::Le, xu, one_u, Ty::BIT);
+                        let clog2 = Expr::Cond {
+                            cond: Box::new(is_le1),
+                            then_e: Box::new(Expr::konst(Ty::INT, 0)),
+                            else_e: Box::new(res),
+                            ty: Ty::INT,
+                        };
+                        Some(coerce(clog2, ty))
+                    }
                     (SysFunc::OneHot, Some(x)) => Some(coerce(
                         bin(BinOp::Eq, count(x), Expr::konst(Ty::INT, 1), Ty::BIT),
                         ty,

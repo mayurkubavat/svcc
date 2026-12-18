@@ -189,6 +189,12 @@ pub enum ScalarKind {
     Queue(Box<IrType>),
     /// Associative array (`V aa[K]` <-> `std::map<K, V>`).
     AssocArray { key: Box<IrType>, val: Box<IrType> },
+    /// Fixed-size unpacked array (`T arr[left:right]` <-> `svcc_fixed_array<T, left, right>`).
+    FixedArray {
+        elem: Box<IrType>,
+        left: i64,
+        right: i64,
+    },
 }
 
 /// Lifetime & memory ownership lowered by `OwnershipPass`.
@@ -792,6 +798,11 @@ pub enum SchedOp {
         ty: IrType,
         name: String,
         init: Option<String>,
+    },
+    If {
+        cond: String,
+        then_ops: Vec<SchedOp>,
+        else_ops: Vec<SchedOp>,
     },
     Call {
         stmt: String,

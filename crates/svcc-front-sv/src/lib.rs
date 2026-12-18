@@ -923,7 +923,7 @@ fn extract_package_func_from_cst(
         .or_else(|| before_name.strip_prefix("static"))
         .unwrap_or(before_name)
         .trim();
-    let return_type = sv_simple_type_to_cpp(clean_ret);
+    let return_type = sv_method_type_to_cpp(clean_ret);
     let mut params = Vec::new();
     if let (Some(lp), Some(rp)) = (header.find('('), header.rfind(')')) {
         let ps = header[lp + 1..rp].trim();
@@ -938,7 +938,7 @@ fn extract_package_func_from_cst(
                     .trim();
                 let mut toks: Vec<&str> = pt.split_whitespace().collect();
                 if let Some(pname) = toks.pop() {
-                    let pty = sv_simple_type_to_cpp(&toks.join(" "));
+                    let pty = sv_method_type_to_cpp(&toks.join(" "));
                     params.push((pty, pname.to_string()));
                 }
             }
@@ -1020,12 +1020,16 @@ fn extract_interface_from_cst(
                 continue;
             };
             let sname = tree.bare_text(sn).trim().to_string();
-            let ty = parse_sv_property_type_with_structs(
+            let mut ty = parse_sv_property_type_with_structs(
                 &dt_txt,
                 enum_widths,
                 struct_names,
                 struct_widths,
             );
+            if let Some(dim) = tree.child(d, SyntaxKind::Dim) {
+                let dim_s = tree.text(dim);
+                ty = wrap_sv_aggregate_dim(ty, &dim_s, enum_widths, struct_names);
+            }
             let decl_txt = tree.text(d);
             let default_expr = decl_txt
                 .split_once('=')
@@ -1215,6 +1219,14 @@ fn parse_dpi_decl(raw: &str, is_export: bool) -> Option<DpiDecl> {
         return_type,
         params,
     })
+}
+
+fn sv_method_type_to_cpp(sv_ty: &str) -> String {
+    match sv_ty.trim() {
+        "string" => "std::string".into(),
+        "shortreal" => "double".into(),
+        other => sv_simple_type_to_cpp(other),
+    }
 }
 
 fn sv_simple_type_to_cpp(sv_ty: &str) -> String {
@@ -1677,7 +1689,7 @@ fn extract_cst_method_sigs(
                     .or_else(|| before_name.strip_prefix("static"))
                     .unwrap_or(before_name)
                     .trim();
-                Some(sv_simple_type_to_cpp(clean))
+                Some(sv_method_type_to_cpp(clean))
             };
             let mut params = Vec::new();
             if let (Some(lp), Some(rp)) = (header.find('('), header.rfind(')')) {
@@ -1692,7 +1704,7 @@ fn extract_cst_method_sigs(
                             .trim();
                         let mut toks: Vec<&str> = pt.split_whitespace().collect();
                         if let Some(pname) = toks.pop() {
-                            let pty = sv_simple_type_to_cpp(&toks.join(" "));
+                            let pty = sv_method_type_to_cpp(&toks.join(" "));
                             params.push((pty, pname.to_string()));
                         }
                     }
@@ -1980,17 +1992,78 @@ fn lower_single_stmt(
                     }
                     if let Some(nm) = tree.child(d, SyntaxKind::Name) {
                         let vname = tree.bare_text(nm).trim().to_string();
+                        let mut local_ty = ty.clone();
+                        if let Some(dim) = tree.child(d, SyntaxKind::Dim) {
+                            let dim_s = tree.text(dim);
+                            local_ty =
+                                wrap_sv_aggregate_dim(local_ty, &dim_s, enum_widths, struct_names);
+                        }
                         let decl_txt = tree.text(d);
                         let init = decl_txt
                             .split_once('=')
                             .map(|(_, r)| sv_default_to_cpp(r.trim()));
                         out.push(SchedOp::LocalDecl {
-                            ty: ty.clone(),
+                            ty: local_ty,
                             name: vname,
                             init,
                         });
                     }
                 }
+            }
+        }
+        SyntaxKind::IfStmt => {
+            let kids: Vec<NodeId> = tree
+                .children(stmt)
+                .filter(|&c| {
+                    !matches!(
+                        tree.kind(c),
+                        SyntaxKind::Attribute | SyntaxKind::StmtLabel
+                    )
+                })
+                .collect();
+            if kids.len() >= 2 {
+                let cond = tree.text(kids[0]).trim().to_string();
+                let mut then_ops = Vec::new();
+                lower_single_stmt(
+                    tree,
+                    kids[1],
+                    clocking_names,
+                    enum_widths,
+                    struct_names,
+                    struct_widths,
+                    &mut then_ops,
+                );
+                let mut else_ops = Vec::new();
+                if let Some(&else_n) = kids.get(2) {
+                    if tree.kind(else_n) == SyntaxKind::ElseClause {
+                        for ec in tree.children(else_n) {
+                            lower_single_stmt(
+                                tree,
+                                ec,
+                                clocking_names,
+                                enum_widths,
+                                struct_names,
+                                struct_widths,
+                                &mut else_ops,
+                            );
+                        }
+                    } else {
+                        lower_single_stmt(
+                            tree,
+                            else_n,
+                            clocking_names,
+                            enum_widths,
+                            struct_names,
+                            struct_widths,
+                            &mut else_ops,
+                        );
+                    }
+                }
+                out.push(SchedOp::If {
+                    cond,
+                    then_ops,
+                    else_ops,
+                });
             }
         }
         SyntaxKind::ParBlock => {
@@ -2258,26 +2331,60 @@ fn lower_single_stmt(
                         });
                     }
                 }
-            } else if let Some((lhs, rhs)) = txt.split_once("<=") {
+            } else if let Some((lhs, rhs, nonblocking)) = split_top_level_assign(&txt) {
                 out.push(SchedOp::Assign {
                     lhs: lhs.trim().to_string(),
                     rhs: rhs.trim().to_string(),
-                    nonblocking: true,
+                    nonblocking,
                 });
-            } else if let Some((lhs, rhs)) = txt.split_once('=') {
-                if !lhs.ends_with('=') && !lhs.ends_with('!') {
-                    out.push(SchedOp::Assign {
-                        lhs: lhs.trim().to_string(),
-                        rhs: rhs.trim().to_string(),
-                        nonblocking: false,
-                    });
-                }
             } else {
                 out.push(SchedOp::Call { stmt: txt });
             }
         }
         _ => {}
     }
+}
+
+/// Splits an assignment statement on a top-level `<=` or `=` operator outside
+/// string literals and parentheses, avoiding false matches inside `$value$plusargs("K=%d", v)`
+/// or `$sformatf("a=%0d", x)`.
+fn split_top_level_assign(txt: &str) -> Option<(&str, &str, bool)> {
+    let bytes = txt.as_bytes();
+    let mut in_str = false;
+    let mut paren_depth: usize = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'<' if paren_depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
+                return Some((&txt[..i], &txt[i + 2..], true));
+            }
+            b'=' if paren_depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+                if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
+                    return Some((&txt[..i], &txt[i + 1..], false));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn lower_timing_control(raw: &str, clocking_names: &HashSet<String>, out: &mut Vec<SchedOp>) {
@@ -2647,6 +2754,46 @@ fn wrap_sv_aggregate_dim(
             width: 0,
             signed: false,
             is_four_state: false,
+        }
+    } else if let Some((lo_s, hi_s)) = inner.split_once(':') {
+        if let (Ok(left), Ok(right)) = (lo_s.trim().parse::<i64>(), hi_s.trim().parse::<i64>()) {
+            IrType {
+                kind: ScalarKind::FixedArray {
+                    elem: Box::new(elem_ty),
+                    left,
+                    right,
+                },
+                width: 0,
+                signed: false,
+                is_four_state: false,
+            }
+        } else {
+            IrType {
+                kind: ScalarKind::DynamicArray(Box::new(elem_ty)),
+                width: 0,
+                signed: false,
+                is_four_state: false,
+            }
+        }
+    } else if let Ok(sz) = inner.parse::<i64>() {
+        if sz > 0 {
+            IrType {
+                kind: ScalarKind::FixedArray {
+                    elem: Box::new(elem_ty),
+                    left: 0,
+                    right: sz - 1,
+                },
+                width: 0,
+                signed: false,
+                is_four_state: false,
+            }
+        } else {
+            IrType {
+                kind: ScalarKind::DynamicArray(Box::new(elem_ty)),
+                width: 0,
+                signed: false,
+                is_four_state: false,
+            }
         }
     } else {
         let key_ty = if inner == "*" {

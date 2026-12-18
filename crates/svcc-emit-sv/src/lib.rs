@@ -679,6 +679,19 @@ fn emit_sv_sched_ops(out: &mut String, ops: &[SchedOp], indent: &str) {
                 let op_s = if *nonblocking { "<=" } else { "=" };
                 let _ = writeln!(out, "{indent}{lhs} {op_s} {rhs};");
             }
+            SchedOp::If {
+                cond,
+                then_ops,
+                else_ops,
+            } => {
+                let _ = writeln!(out, "{indent}if ({cond}) begin");
+                emit_sv_sched_ops(out, then_ops, &format!("{indent}  "));
+                if !else_ops.is_empty() {
+                    let _ = writeln!(out, "{indent}end else begin");
+                    emit_sv_sched_ops(out, else_ops, &format!("{indent}  "));
+                }
+                let _ = writeln!(out, "{indent}end");
+            }
             SchedOp::Call { stmt } => {
                 let _ = writeln!(out, "{indent}{stmt};");
             }
@@ -765,6 +778,9 @@ pub fn format_sv_type(ty: &IrType) -> String {
         ScalarKind::Queue(inner) => format!("{}[$]", format_sv_type(inner)),
         ScalarKind::AssocArray { key, val } => {
             format!("{}[{}]", format_sv_type(val), format_sv_type(key))
+        }
+        ScalarKind::FixedArray { elem, left, right } => {
+            format!("{}[{left}:{right}]", format_sv_type(elem))
         }
         ScalarKind::LogicVector => {
             let s = if ty.signed { " signed" } else { "" };
