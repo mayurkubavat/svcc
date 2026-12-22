@@ -25,8 +25,10 @@ Usage:
 import argparse
 import collections
 import concurrent.futures
+import datetime as dt
 import json
 import os
+import platform
 import re
 import resource
 import shutil
@@ -38,6 +40,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 
 def limit(mem_gb):
+    if sys.platform == "darwin":
+        return None
     def apply():
         b = int(mem_gb * (1 << 30))
         resource.setrlimit(resource.RLIMIT_AS, (b, b))
@@ -87,7 +91,14 @@ def measure(design, module, path, plan, opts):
         rec["convert"] = "ok"
         rec["notes"] = sum(1 for l in err.splitlines() if l.startswith("note:"))
         try:
-            rec["sc_lines"] = sum(1 for _ in open(hpp))
+            hpp_txt = open(hpp, errors="replace").read()
+            rec["sc_lines"] = hpp_txt.count("\n")
+            clks = set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\.(?:pos|neg|posedge_event|negedge_event)\(\)", hpp_txt))
+            # Filter out async reset signals when counting root clocks: any signal tested in `if (!rst)` / `if (rst)`
+            async_rsts = set(re.findall(r"\bif\s*\(\s*!?\s*([A-Za-z_][A-Za-z0-9_]*)\.read\(\)\s*\)", hpp_txt))
+            root_clks = clks - async_rsts if len(clks) > 1 and (clks - async_rsts) else clks
+            rec["sc_clocks"] = len(root_clks)
+            rec["sc_methods"] = len(re.findall(r"\bSC_METHOD\(", hpp_txt))
         except OSError:
             pass
     else:
@@ -125,6 +136,9 @@ def measure(design, module, path, plan, opts):
         if rec["compile"] == "ok":
             shutil.rmtree(work, ignore_errors=True)
         return rec
+    if opts.stage == "compile-prove":
+        shutil.rmtree(work, ignore_errors=True)
+        return prove(rec, files, dargs, module, opts)
 
     env = dict(os.environ, SYSTEMC_HOME=opts.systemc)
     code, out, err, secs = run(
@@ -171,16 +185,24 @@ def prove(rec, files, dargs, module, opts):
         if cpp:
             rec["prove_cpp"] = cpp["verdict"]
             rec["prove_paired"] = cpp.get("states_paired")
+            rec["prove_outputs"] = cpp.get("outputs_compared")
             rec["prove_z3_us"] = cpp.get("solver_time_us")
         else:
             rec["prove_cpp"] = "unchecked"
             rec["prove_reason"] = (js.get("cpp_unchecked") or "")[:240]
     elif "NotCovered" in js:
         rec["prove_reason"] = js["NotCovered"].get("reason", "")[:240]
-    if rec["prove"] in ("fail", "error", "timeout"):
-        # Verdict lines and their indented notes (the first note says why), not the JSON.
+    if rec["prove"] in ("fail", "error", "timeout", "bounded"):
+        notes = []
+        if "lowering" in js:
+            notes.extend(js["lowering"].get("notes") or [])
+            if js.get("generated_cpp"):
+                notes.extend(js["generated_cpp"].get("notes") or [])
+            elif js.get("cpp_unchecked"):
+                notes.append(js["cpp_unchecked"])
         text = err + (out[:start] + out[out.rfind("}") + 1:] if start >= 0 else out)
-        rec["prove_messages"] = [l.strip()[:240] for l in text.splitlines() if l.strip()][:8]
+        notes.extend(l.strip() for l in text.splitlines() if l.strip())
+        rec["prove_messages"] = [n[:240] for n in notes if n][:8]
     return rec
 
 
@@ -193,15 +215,64 @@ def design_args(design, module, plan):
     return files, dargs
 
 
+def tool_line(cmd):
+    try:
+        s = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=10).strip()
+        return s.splitlines()[0].strip() if s else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def build_meta(opts, stage):
+    rev = tool_line(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"])
+    full_sha = tool_line(["git", "-C", ROOT, "rev-parse", "HEAD"])
+    rustc = tool_line(["rustc", "--version"])
+    if rustc == "unknown":
+        fb = os.path.expanduser("~/.cargo/bin/rustc")
+        if os.path.exists(fb):
+            rustc = tool_line([fb, "--version"])
+    if rustc == "unknown":
+        raise RuntimeError("rustc --version unavailable; refusing to write 'unknown' provenance")
+    cpu = "unknown"
+    ram_gb = None
+    if sys.platform == "darwin":
+        cpu = tool_line(["sysctl", "-n", "machdep.cpu.brand_string"])
+        ms = tool_line(["sysctl", "-n", "hw.memsize"])
+        if ms.isdigit():
+            ram_gb = round(int(ms) / (1 << 30), 1)
+    elif os.path.exists("/proc/cpuinfo"):
+        for line in open("/proc/cpuinfo", errors="replace"):
+            if "model name" in line:
+                cpu = line.split(":", 1)[1].strip()
+                break
+    return {
+        "svcc": rev,
+        "git_commit": full_sha,
+        "svcc_version": tool_line([opts.svcc, "--version"]),
+        "rustc": rustc,
+        "z3": tool_line(["z3", "--version"]),
+        "verilator": tool_line(["verilator", "--version"]),
+        "yosys": tool_line(["yosys", "-V"]),
+        "os": f"{platform.system()}-{platform.release()}-{platform.machine()}",
+        "cpu": cpu,
+        "logical_cores": os.cpu_count(),
+        "ram_gb": ram_gb,
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
+        "stage": stage,
+        "steps": opts.steps,
+        "timeout": opts.timeout,
+        "prove_timeout": opts.prove_timeout,
+        "prove_from": opts.prove_from,
+    }
+
+
 def do_run(opts):
     sys.path.insert(0, opts.census_tool)
     import census  # noqa: E402  (the svlang front-end census tool)
     os.makedirs(opts.work, exist_ok=True)
     with open(opts.out, "w") as out:
-        rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
         stage = "prove-from" if opts.passed is not None else opts.stage
-        out.write(json.dumps({"meta": {"svcc": rev, "stage": stage, "steps": opts.steps, "timeout": opts.timeout,
-                                       "prove_from": opts.prove_from}}) + "\n")
+        out.write(json.dumps({"meta": build_meta(opts, stage)}, sort_keys=True) + "\n")
         for entry in census.load_corpus():
             if opts.only and entry["name"] not in opts.only:
                 continue
@@ -317,13 +388,11 @@ def do_report(path, md_path):
 def fail_cause(r):
     """Cause of an rtl-prove exit 1, from its messages."""
     text = " ".join(r.get("prove_messages") or [])
-    if "start values differ" in text or ("DIFFERENCE FOUND" in text and "z3 0 us" in text):
-        # pair.rs returns before calling the solver when declared start values disagree;
-        # earlier runs dropped the indented note, the zero solver time still marks this path.
+    if "start values" in text or ("DIFFERENCE FOUND" in text and "z3 0 us" in text):
         return "start values of paired states differ (no solver run)"
-    if "DIFFERENCE FOUND" in text:
+    if "DIFFERENCE FOUND" in text or "counterexample" in text.lower() or "spec " in text or "undefined behaviour" in text:
         return "solver found a difference"
-    if "solver gave no answer" in text:
+    if "solver gave no answer" in text or r.get("prove_cpp") == "Inconclusive" or r.get("prove_lowering") == "Inconclusive":
         return "solver gave no answer (Z3 time limit)"
     if "no outputs to compare" in text:
         return "module has no outputs to compare"
@@ -397,7 +466,7 @@ def main():
     ap.add_argument("--corpus")
     ap.add_argument("--only", nargs="*", default=[])
     ap.add_argument("--module", nargs="*", default=[], help="only these modules")
-    ap.add_argument("--stage", choices=["convert", "compile", "cosim", "prove"], default="cosim")
+    ap.add_argument("--stage", choices=["convert", "compile", "compile-prove", "cosim", "prove"], default="cosim")
     ap.add_argument("--prove-from", help="results of an earlier cosim run: prove only the modules that passed there")
     ap.add_argument("--prove-timeout", type=int, default=600, help="seconds for one rtl-prove run")
     ap.add_argument("--jobs", type=int, default=4)

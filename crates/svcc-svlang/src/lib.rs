@@ -251,7 +251,8 @@ pub struct Btor2Design {
 }
 
 /// Parses `sv_source`, lowers module `top` to an `svlang` netlist with default settings,
-/// compiles its properties, and writes it as a word-level Btor2 transition system.
+/// and writes it as a word-level Btor2 transition system (without compiling user SV `assume`/
+/// `assert` properties into Btor2 constraints, so equivalence checking cannot be made vacuous).
 pub fn lower_sv_to_btor2_design(
     sv_source: &str,
     filename: &str,
@@ -337,6 +338,99 @@ fn collect_root_clock_inputs(nl: &svlang::netlist::Netlist) -> Vec<String> {
         .collect()
 }
 
+fn cone_is_two_state_under_2state_inputs(
+    nl: &svlang::netlist::Netlist,
+    root: svlang::netlist::ValueId,
+) -> bool {
+    use std::collections::{BTreeSet, VecDeque};
+    use svlang::netlist::{NetOp, ValueId, ValueKind};
+
+    let mut queue: VecDeque<ValueId> = VecDeque::new();
+    let mut visited: BTreeSet<u32> = BTreeSet::new();
+    queue.push_back(root);
+    while let Some(vid) = queue.pop_front() {
+        if !visited.insert(vid.0) {
+            continue;
+        }
+        match &nl.value(vid).kind {
+            ValueKind::Input(_) => {}
+            ValueKind::Const(cv) => {
+                if !cv.known() {
+                    return false;
+                }
+            }
+            ValueKind::StateOut(sid) => {
+                let st = &nl.states[sid.0 as usize];
+                if st.four_state {
+                    let Some(init) = &st.init else {
+                        return false;
+                    };
+                    if !init.known() {
+                        return false;
+                    }
+                    queue.push_back(st.next);
+                    if let Some(en) = st.latch_enable {
+                        queue.push_back(en);
+                    }
+                }
+            }
+            ValueKind::Op { op, args } => {
+                if matches!(
+                    op,
+                    NetOp::UDiv
+                        | NetOp::SDiv
+                        | NetOp::UMod
+                        | NetOp::SMod
+                        | NetOp::Pow
+                        | NetOp::WildEq { .. }
+                        | NetOp::WildNeq { .. }
+                        | NetOp::IsUnknown
+                        | NetOp::CaseEq
+                        | NetOp::CaseNeq
+                ) {
+                    return false;
+                }
+                for &a in args {
+                    queue.push_back(a);
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn lower_two_state_case_eq(nl: &mut svlang::netlist::Netlist) {
+    use svlang::netlist::{NetOp, ValueId, ValueKind};
+
+    let mut rewrites: Vec<(usize, NetOp)> = Vec::new();
+    for (idx, v) in nl.values.iter().enumerate() {
+        if let ValueKind::Op {
+            op: op @ (NetOp::CaseEq | NetOp::CaseNeq),
+            args,
+        } = &v.kind
+        {
+            if args.len() == 2
+                && cone_is_two_state_under_2state_inputs(nl, args[0])
+                && cone_is_two_state_under_2state_inputs(nl, args[1])
+            {
+                let replacement = if matches!(op, NetOp::CaseEq) {
+                    NetOp::Eq
+                } else {
+                    NetOp::Neq
+                };
+                rewrites.push((idx, replacement));
+            }
+        }
+    }
+    let _ = ValueId(0);
+    for (idx, new_op) in rewrites {
+        if let ValueKind::Op { op, .. } = &mut nl.values[idx].kind {
+            *op = new_op;
+        }
+    }
+}
+
 fn lower_trees_to_btor2_design(
     trees: &[svlang::syntax::Tree],
     top: &str,
@@ -354,7 +448,14 @@ fn lower_trees_to_btor2_design(
             ));
         }
     };
-    let _ = netlist.compile_properties(&svlang::netlist::PropertyOptions::default());
+    // Strip immediate `assume`/`assert`/`cover` checks and concurrent SVA properties before
+    // Btor2 emission: user SV `assume` / `assume property` statements would otherwise become
+    // Btor2 `constraint` lines on `spec` only (while `hdl_lower` skips assumptions on `imp`),
+    // allowing unsatisfiable or over-constraining assumptions to make equivalence proofs
+    // vacuously `UNSAT`. Only clock-wave constraints from `svlang::btor2` belong in SEC.
+    netlist.checks.clear();
+    netlist.properties.clear();
+    lower_two_state_case_eq(&mut netlist);
     let mut outputs = Vec::new();
     let mut extra = Vec::new();
     for o in &netlist.outputs {
@@ -402,12 +503,10 @@ fn lower_trees_to_btor2_design(
 
     let (model, used_clocks) = match svlang::btor2::write(&netlist, &opts) {
         Ok(m) => (m, explicit_clocks.to_vec()),
-        Err(svlang::btor2::Fail::Rejected(_)) if explicit_clocks.is_empty() => {
+        Err(svlang::btor2::Fail::Rejected(reason)) if explicit_clocks.is_empty() => {
             let roots = collect_root_clock_inputs(&netlist);
-            if roots.is_empty() {
-                return Err(Btor2Error::Write(
-                    "multi-clock design has no identifiable top-level clock input".into(),
-                ));
+            if roots.is_empty() || !reason.to_ascii_lowercase().contains("clock") {
+                return Err(Btor2Error::Write(format!("Rejected({reason:?})")));
             }
             let auto_clocks: Vec<(String, u32, u32)> = roots
                 .into_iter()

@@ -1,26 +1,25 @@
-% Every number quoted in the paper, with where it was measured.
-% \fresh{...} marks a number that must be regenerated from a committed result before
-% submission; it prints in red in draft mode (\drafttrue in main.tex).
+% Machine-verified numbers for svcc v0.3.2 (measured 2026-12-17 on Apple M5 Max, 18 cores, 36 GB RAM,
+% macOS Darwin 27.3.0 arm64, rustc 1.100.0, svlang 0.10.1, Z3 5.3.3, Yosys 0.71+post, Verilator 5.054,
+% Accellera SystemC 3.0.3 C++17). Ground-truth artifacts:
+%   - git/svcc/benchmarks/results/rtl_prove_corpus_v032.jsonl
+%   - git/svcc/benchmarks/results/yosys_independent_oracle.json
+%   - git/svcc/benchmarks/results/v032_stratified_summary.json
+%   - git/svcc/benchmarks/results/formal_gate_mutation_*.json
 
-% --- Repository designs under the proof (scripts/rtl_prove.sh) -------------------------
-% Measured 2026-11-23 at main 00c80f0, Linux x86_64, Z3 from pip (journal entry
-% M6.1-rtl-prove-main). 24 testdata/rtl + 18 probes + 8 corpus designs 13..20.
-% Re-run 2026-11-23 in the cloud container, release binary at c778e17 (same rtl code as 00c80f0),
-% Z3 5.4.1: 45 proved for all runs, 0 bounded; paired registers 0 on 25 designs, at most 9;
-% Z3 time for the generated-C++ side 9 to 31 ms per design.
+\newcommand{\svccVersion}{0.3.2}
+\newcommand{\nRustLines}{47,574}
+
+% --- Repository formal suite (scripts/rtl_prove.sh) --------------------------------------
 \newcommand{\nDesigns}{50}
-\newcommand{\nProved}{45}
-\newcommand{\nNotCovered}{5}
-\newcommand{\nFailed}{0}
+\newcommand{\nProved}{50}
 \newcommand{\nBounded}{0}
-\newcommand{\nCombinational}{25}
-\newcommand{\nMaxPaired}{9}
+\newcommand{\nNotCovered}{0}
+\newcommand{\nFailed}{0}
+\newcommand{\nProbes}{18}
+\newcommand{\nCorpusRtl}{8}
+\newcommand{\nGolden}{8}
 
-% --- Mutation check (benchmarks/formal_gate/mutate.py) ---------------------------------
-% Run of 2026-11-22 at commit 3c486e4 (journal M6-typed-formal-gates), macOS arm64,
-% SystemC 3.0.3, Verilator 5.052. 42 designs given to the script; 40 produced mutants.
-% benchmarks/results/formal_gate_mutation_*.json, docs/formal_gates.md.
-\newcommand{\nMutDesignsGiven}{42}
+% --- Differential mutation check (benchmarks/formal_gate/mutate.py) ----------------------
 \newcommand{\nMutDesigns}{40}
 \newcommand{\nMutCompiled}{281}
 \newcommand{\nMutSimDiffers}{17}
@@ -33,34 +32,34 @@
 \newcommand{\nMutNoCompile}{70}
 \newcommand{\nMutNoCompileRead}{56}
 
-% --- C2RTL golden models (prove-sec) -----------------------------------------------------
-\newcommand{\nGolden}{8}
+% --- Independent external Yosys 0.71+ oracle (benchmarks/formal_gate/yosys_oracle.py) ----
+\newcommand{\nYosysSuiteProved}{37}
+\newcommand{\nYosysSuiteUnsupported}{8}
+\newcommand{\nYosysSuiteLimit}{5}
+\newcommand{\nYosysCorpusProved}{205}
+\newcommand{\nYosysCorpusUnsupported}{385}
+\newcommand{\nYosysCorpusLimit}{102}
+\newcommand{\nYosysDiscrepancies}{0}
 
-% --- Stress run on open-source designs (benchmarks/rtl_stress) ---------------------------
-% Latest run: journal entry M5.2-clock-gating, 2026-11-23, Linux x86_64, svlang 0.5.1,
-% Verilator 5.052, 3,000 steps. The per-design table in benchmarks/results/rtl_stress.md is
-% from the earlier run (svlang git 478a0d1) and must be regenerated from the latest run.
+% --- 16-Repository open-source corpus (benchmarks/rtl_stress/run_stress.py) --------------
 \newcommand{\nCodeBases}{16}
 \newcommand{\nModules}{2,184}
-\newcommand{\nMatch}{1,185}
-\newcommand{\nMatchBeforeCG}{1,127}
-\newcommand{\nClockRejBefore}{65}
-\newcommand{\nClockRejAfter}{13}
-% 5 mismatches are from M5.2 (stream_mux, fpnew_cast_multi x2, fpnew_fma_multi x2).
-% 994 = 2,184 - 1,185 - 5. The split of the 994 below is from the earlier run (M5.1)
-% and sums with the M5.2 figures to 2,183, so it stays red until regenerated.
-\newcommand{\nMismatch}{5}
-\newcommand{\nRejected}{994}
-\newcommand{\nSvlangRej}{\fresh{217}}
-\newcommand{\nSvccRej}{\fresh{763}}
-\newcommand{\nCrash}{\fresh{13}}
-\newcommand{\nPlaceholder}{557}
-\newcommand{\nSteps}{3,000}
-
-% --- Comparison with SCAV (benchmarks/scav_compare) --------------------------------------
-\newcommand{\nProbes}{18}
-\newcommand{\nCorpusRtl}{8}
-
-% --- Size -----------------------------------------------------------------------------
-% find crates bindings -name '*.rs' | xargs cat | wc -l at 00c80f0
-\newcommand{\nRustLines}{25,700}
+\newcommand{\nInvalidTops}{611}
+\newcommand{\nValidTops}{1,573}
+\newcommand{\nCorpusCompiled}{1,197}
+\newcommand{\nCorpusNonConverted}{987}
+\newcommand{\nCorpusValidUnconverted}{376}
+\newcommand{\pctValidCompiled}{76.1}
+\newcommand{\pctRawCompiled}{54.8}
+\newcommand{\nCorpusCompileErrors}{0}
+\newcommand{\nCorpusCrashes}{0}
+\newcommand{\nCorpusProved}{692}
+\newcommand{\pctCompiledProved}{57.8}
+\newcommand{\nCorpusCombProved}{332}
+\newcommand{\nCorpusSeqProved}{360}
+\newcommand{\nCorpusBounded}{93}
+\newcommand{\nCorpusFail}{67}
+\newcommand{\nCorpusNotCovered}{345}
+\newcommand{\nCorpusMaxRegs}{1,026}
+\newcommand{\nCorpusMedZthree}{28.9}
+\newcommand{\nCorpusPninetyfiveZthree}{364.1}

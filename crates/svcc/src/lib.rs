@@ -61,7 +61,13 @@ pub fn sv_to_sc_with_options(
         .lower_str(filename, sv_source)?;
     let emitter = ScEmitter::new();
     PassPipeline::for_target(emitter.capabilities()).run_all(&mut module)?;
-    emit_sc_with_typed_rtl_policy(filename, sv_source, module, &emitter, options.edition_policy)
+    emit_sc_with_typed_rtl_policy(
+        filename,
+        sv_source,
+        module,
+        &emitter,
+        options.edition_policy,
+    )
 }
 
 /// Compiles SystemVerilog into C++17 SystemC enforcing an explicit [`EditionPolicy`].

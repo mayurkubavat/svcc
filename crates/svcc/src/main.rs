@@ -767,6 +767,25 @@ fn cmd_roundtrip_check(
     }
 
     for prop in &m_sv.properties {
+        let Some(sc_prop) = m_sc.properties.iter().find(|p| p.name == prop.name) else {
+            return Err(SvccError::new(
+                "roundtrip/sva",
+                format!(
+                    "emitted SystemC is missing SVA observer for '{}'",
+                    prop.name
+                ),
+            ));
+        };
+        let pair_bmc = prove_sva_pair_equivalence(prop, sc_prop, 6)?;
+        if pair_bmc.verdict == SmtVerdict::CounterexampleSat {
+            return Err(SvccError::new(
+                "roundtrip/sva",
+                format!(
+                    "emitted SVA observer '{}' differs from source spec (min/max {}..{} vs {}..{})",
+                    prop.name, prop.min_delay, prop.max_delay, sc_prop.min_delay, sc_prop.max_delay
+                ),
+            ));
+        }
         let bmc = if prop.is_cover {
             prove_sva_cover_multiplicity_bmc(prop, 6, true)?
         } else {
@@ -1077,6 +1096,16 @@ fn cmd_bench(reg: &LanguageRegistry, input_path: &str, iters: usize) -> Result<(
 
     let mut sva_verdict = SmtVerdict::EquivalentUnsat;
     for prop in &m_sv.properties {
+        let Some(sc_prop) = m_sc.properties.iter().find(|p| p.name == prop.name) else {
+            sva_verdict = SmtVerdict::CounterexampleSat;
+            continue;
+        };
+        let pair_bmc = prove_sva_pair_equivalence(prop, sc_prop, 6)?;
+        z3_total_us += pair_bmc.solver_time_us;
+        if pair_bmc.verdict != SmtVerdict::EquivalentUnsat {
+            sva_verdict = pair_bmc.verdict;
+            continue;
+        }
         let bmc = prove_sva_bmc_equivalence(prop, 6)?;
         z3_total_us += bmc.solver_time_us;
         if bmc.verdict != SmtVerdict::EquivalentUnsat {

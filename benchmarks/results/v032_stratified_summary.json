@@ -1,0 +1,373 @@
+{
+  "meta": {
+    "cpu": "Apple M5 Max",
+    "git_commit": "9994553b80b289afc7ce2d02bbdddc87aadecf6c",
+    "logical_cores": 18,
+    "os": "Darwin-27.3.0-arm64",
+    "prove_from": null,
+    "prove_timeout": 30,
+    "ram_gb": 36.0,
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew)",
+    "stage": "compile-prove",
+    "steps": 5000,
+    "svcc": "9994553",
+    "svcc_version": "svcc 0.3.2",
+    "timeout": 60,
+    "timestamp_utc": "2026-12-17T17:17:48+00:00",
+    "verilator": "Verilator 5.054 2026-11-01 rev vUNKNOWN-built20261101",
+    "yosys": "Yosys 0.71+post (git sha1 5628c13240f670b97aaaca3d47940c4afb8ff572, Release, AppleClang clang++ 21.0.0.21000401)",
+    "z3": "Z3 version 5.3.3 - 64 bit - build hashcode 430d19e697e2ec9bad79ff210d41b4a7a5fcfa3e"
+  },
+  "totals": {
+    "modules": 2184,
+    "invalid_top": 611,
+    "valid_top": 1573,
+    "converted": 1197,
+    "cpp_compiles": 1197,
+    "cosim_pass_m52": 1188,
+    "proved": 692,
+    "bounded": 93,
+    "fail_or_timeout": 67,
+    "notcovered": 345,
+    "yosys_proved": 205
+  },
+  "max_paired_registers_proved": 1026,
+  "proved_z3_ms": {
+    "median": 28.9,
+    "p95": 364.1,
+    "max": 21954.1
+  },
+  "per_repository": [
+    {
+      "design": "axi",
+      "modules": 118,
+      "invalid_top": 111,
+      "valid_top": 7,
+      "converted": 7,
+      "cpp_compiles": 7,
+      "cosim_pass_m52": 7,
+      "proved": 3,
+      "bounded": 1,
+      "fail_or_timeout": 1,
+      "notcovered": 2,
+      "yosys_proved": 0
+    },
+    {
+      "design": "basejump_stl",
+      "modules": 314,
+      "invalid_top": 285,
+      "valid_top": 29,
+      "converted": 26,
+      "cpp_compiles": 26,
+      "cosim_pass_m52": 25,
+      "proved": 20,
+      "bounded": 1,
+      "fail_or_timeout": 1,
+      "notcovered": 4,
+      "yosys_proved": 7
+    },
+    {
+      "design": "biriscv",
+      "modules": 46,
+      "invalid_top": 4,
+      "valid_top": 42,
+      "converted": 36,
+      "cpp_compiles": 36,
+      "cosim_pass_m52": 36,
+      "proved": 28,
+      "bounded": 3,
+      "fail_or_timeout": 5,
+      "notcovered": 0,
+      "yosys_proved": 16
+    },
+    {
+      "design": "caliptra-rtl",
+      "modules": 401,
+      "invalid_top": 27,
+      "valid_top": 374,
+      "converted": 262,
+      "cpp_compiles": 262,
+      "cosim_pass_m52": 260,
+      "proved": 161,
+      "bounded": 15,
+      "fail_or_timeout": 22,
+      "notcovered": 64,
+      "yosys_proved": 39
+    },
+    {
+      "design": "common_cells",
+      "modules": 200,
+      "invalid_top": 6,
+      "valid_top": 194,
+      "converted": 175,
+      "cpp_compiles": 175,
+      "cosim_pass_m52": 175,
+      "proved": 121,
+      "bounded": 38,
+      "fail_or_timeout": 2,
+      "notcovered": 14,
+      "yosys_proved": 36
+    },
+    {
+      "design": "cv32e40p",
+      "modules": 123,
+      "invalid_top": 11,
+      "valid_top": 112,
+      "converted": 97,
+      "cpp_compiles": 97,
+      "cosim_pass_m52": 94,
+      "proved": 55,
+      "bounded": 7,
+      "fail_or_timeout": 8,
+      "notcovered": 27,
+      "yosys_proved": 16
+    },
+    {
+      "design": "cv32e40x",
+      "modules": 42,
+      "invalid_top": 10,
+      "valid_top": 32,
+      "converted": 30,
+      "cpp_compiles": 30,
+      "cosim_pass_m52": 30,
+      "proved": 15,
+      "bounded": 0,
+      "fail_or_timeout": 0,
+      "notcovered": 15,
+      "yosys_proved": 0
+    },
+    {
+      "design": "cva6",
+      "modules": 84,
+      "invalid_top": 68,
+      "valid_top": 16,
+      "converted": 7,
+      "cpp_compiles": 7,
+      "cosim_pass_m52": 7,
+      "proved": 3,
+      "bounded": 0,
+      "fail_or_timeout": 0,
+      "notcovered": 4,
+      "yosys_proved": 0
+    },
+    {
+      "design": "cvfpu",
+      "modules": 12,
+      "invalid_top": 3,
+      "valid_top": 9,
+      "converted": 9,
+      "cpp_compiles": 9,
+      "cosim_pass_m52": 7,
+      "proved": 3,
+      "bounded": 0,
+      "fail_or_timeout": 3,
+      "notcovered": 3,
+      "yosys_proved": 0
+    },
+    {
+      "design": "ibex",
+      "modules": 30,
+      "invalid_top": 3,
+      "valid_top": 27,
+      "converted": 20,
+      "cpp_compiles": 20,
+      "cosim_pass_m52": 20,
+      "proved": 5,
+      "bounded": 3,
+      "fail_or_timeout": 0,
+      "notcovered": 12,
+      "yosys_proved": 0
+    },
+    {
+      "design": "opentitan",
+      "modules": 615,
+      "invalid_top": 35,
+      "valid_top": 580,
+      "converted": 417,
+      "cpp_compiles": 417,
+      "cosim_pass_m52": 417,
+      "proved": 206,
+      "bounded": 20,
+      "fail_or_timeout": 13,
+      "notcovered": 178,
+      "yosys_proved": 38
+    },
+    {
+      "design": "picorv32",
+      "modules": 21,
+      "invalid_top": 6,
+      "valid_top": 15,
+      "converted": 8,
+      "cpp_compiles": 8,
+      "cosim_pass_m52": 8,
+      "proved": 6,
+      "bounded": 0,
+      "fail_or_timeout": 0,
+      "notcovered": 2,
+      "yosys_proved": 6
+    },
+    {
+      "design": "scr1",
+      "modules": 38,
+      "invalid_top": 1,
+      "valid_top": 37,
+      "converted": 29,
+      "cpp_compiles": 29,
+      "cosim_pass_m52": 29,
+      "proved": 22,
+      "bounded": 0,
+      "fail_or_timeout": 3,
+      "notcovered": 4,
+      "yosys_proved": 13
+    },
+    {
+      "design": "serv",
+      "modules": 73,
+      "invalid_top": 41,
+      "valid_top": 32,
+      "converted": 25,
+      "cpp_compiles": 25,
+      "cosim_pass_m52": 25,
+      "proved": 13,
+      "bounded": 2,
+      "fail_or_timeout": 4,
+      "notcovered": 6,
+      "yosys_proved": 11
+    },
+    {
+      "design": "tech_cells_generic",
+      "modules": 12,
+      "invalid_top": 0,
+      "valid_top": 12,
+      "converted": 10,
+      "cpp_compiles": 10,
+      "cosim_pass_m52": 10,
+      "proved": 8,
+      "bounded": 0,
+      "fail_or_timeout": 2,
+      "notcovered": 0,
+      "yosys_proved": 8
+    },
+    {
+      "design": "verilog-axi",
+      "modules": 55,
+      "invalid_top": 0,
+      "valid_top": 55,
+      "converted": 39,
+      "cpp_compiles": 39,
+      "cosim_pass_m52": 38,
+      "proved": 23,
+      "bounded": 3,
+      "fail_or_timeout": 3,
+      "notcovered": 10,
+      "yosys_proved": 15
+    }
+  ],
+  "by_register_depth": [
+    {
+      "bucket": "0 (Combinational)",
+      "checked": 367,
+      "proved": 332,
+      "bounded": 35,
+      "fail_or_timeout": 0,
+      "median_z3_ms": 30.9,
+      "p95_z3_ms": 426.6,
+      "max_z3_ms": 21954.1
+    },
+    {
+      "bucket": "1--32 registers",
+      "checked": 404,
+      "proved": 346,
+      "bounded": 58,
+      "fail_or_timeout": 0,
+      "median_z3_ms": 26.5,
+      "p95_z3_ms": 324.9,
+      "max_z3_ms": 10547.2
+    },
+    {
+      "bucket": "33--256 registers",
+      "checked": 13,
+      "proved": 13,
+      "bounded": 0,
+      "fail_or_timeout": 0,
+      "median_z3_ms": 44.9,
+      "p95_z3_ms": 95.7,
+      "max_z3_ms": 134.0
+    },
+    {
+      "bucket": "257+ registers",
+      "checked": 1,
+      "proved": 1,
+      "bounded": 0,
+      "fail_or_timeout": 0,
+      "median_z3_ms": 672.9,
+      "p95_z3_ms": 672.9,
+      "max_z3_ms": 672.9
+    }
+  ],
+  "by_clock_topology": [
+    {
+      "topology": "0 clocks (combinational)",
+      "compiled": 383,
+      "proved": 318,
+      "bounded": 0,
+      "fail_or_timeout": 20,
+      "notcovered": 45
+    },
+    {
+      "topology": "1 root clock (incl. ICG -> enable)",
+      "compiled": 639,
+      "proved": 335,
+      "bounded": 60,
+      "fail_or_timeout": 38,
+      "notcovered": 206
+    },
+    {
+      "topology": ">=2 clocks (multi-clock)",
+      "compiled": 175,
+      "proved": 39,
+      "bounded": 33,
+      "fail_or_timeout": 9,
+      "notcovered": 94
+    }
+  ],
+  "non_converted_stage": {
+    "subset": 758,
+    "front": 222,
+    "timeout": 7
+  },
+  "non_converted_taxonomy": {
+    "behavioral_or_sim_sv": 25,
+    "non_standalone_or_param_template": 180,
+    "synthesizable_subset_gap": 775,
+    "resource_or_limit": 7
+  },
+  "notcovered_taxonomy": {
+    "cpp_lifter_form": 71,
+    "other_proof_boundary": 248,
+    "array_or_mem_init": 6,
+    "multi_or_derived_clock": 20
+  },
+  "fail_or_timeout_causes": {
+    "module has no outputs to compare": 6,
+    "timeout": 55,
+    "start values of paired states differ (no solver run)": 3,
+    "construct not supported on the proof path": 3
+  },
+  "yosys_repo_suite": {
+    "yosys_lifted_unsupported": 3,
+    "yosys_sv_unsupported": 5,
+    "yosys_lifted_timeout": 4,
+    "proved": 37,
+    "yosys_icg_latch_clock_unmodeled": 1
+  },
+  "yosys_open_source_corpus": {
+    "yosys_sv_unsupported": 348,
+    "yosys_lifted_timeout": 86,
+    "proved": 205,
+    "yosys_sv_timeout": 2,
+    "unproved_or_mismatch": 13,
+    "yosys_lifted_unsupported": 37,
+    "yosys_icg_latch_clock_unmodeled": 1
+  }
+}

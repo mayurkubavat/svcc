@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.2 (2026-12-21)
+
+- **Formal Soundness, Codegen & Lowering Hardening (`svcc-svlang`, `svcc-equiv`, `svcc-front-sv`, `svcc-front-sc`, `svcc-emit-sc`, `svcc-emit-sv`, `svcc`):**
+  - Eliminated `rtl-prove` vacuity from asymmetric `spec` SV `assume` constraints and added non-vacuity checks across all 4 proof return paths (`svcc-svlang`, `svcc-equiv::pair`).
+  - Hardened UPF isolation proofs with 1-step inductive next-state leak checks, scalarized array outputs, fail-closed empty `diffs`, and non-vacuity verification (`svcc-equiv::upf_miter`, `svcc::upf`).
+  - Closed combinational NBA self-read hazards, guarded `svcc-emit-sv` NBA downgrades on disjoint reads/blocking writes, fixed dynamic part-select `W > base.w` / unsigned wraparound on both RHS and LHS, eliminated C++17 signed `Neg`/`Div`/`Mod` UB, enforced hygienic `svcc_tmp_*` temporaries, hardened CRV miter type/signedness checks and unclamped SVA `pending_age_`, fixed mixed-direction unpacked array copies/child ports and Verilator signed sub-word masking, added a 3-way `===`/`!==` X/Z classifier, fixed 64-bit `case` `ULL` literals, expression async resets, and `[0:0]` vector clocks, and filtered synthetic `svcc_*` runtime helper templates during SC lifting.
+- **Combinational Live-In Sensitivity & Self-Read Enforcement (`svcc-front-sc::hdl_lift`):** Added forward per-bit and per-element must-kill dataflow analysis for level-sensitive `SC_METHOD` processes. Rejects combinational methods that read the prior-delta value of any bit or unpacked-array element before overwriting it on all control-flow paths while also writing that target (`assign y = t, t = ~a;` in a single `SC_METHOD`), and removes the local-copy alias exemption from sensitivity-list completeness checking on live-in array elements.
+- **Compile-Time LP64 Two's-Complement ABI Guard (`svcc::cosim`):** Added compile-time `static_assert` verification (`sizeof(int) == 4`, `sizeof(long long) == 8`, `(-2LL >> 1) == -1LL`) to generated `rtl-cosim` harnesses and `systemc_semantics_probe.cpp`, matching `cxx_sem`'s C++17/C++20 arithmetic signed shift model without degrading emitted SystemC readability.
+- **Independent External Yosys Oracle (`benchmarks/formal_gate/yosys_oracle.py`):** Added standalone equivalence cross-check invoking external Yosys (`read_verilog -sv`, `write_btor -s`, `equiv_induct`) on raw SystemVerilog versus `svcc-front-sc`-lifted C++, eliminating both `svlang` and `svcc-equiv` on the Yosys-supported subset.
+- **Benchmark Provenance & Corpus Harness (`run_stress.py`, `record_result.py`):** Updated `run_stress.py` for structured `--json` proof notes, clock-count/method-count extraction, and complete host/CPU/RAM/`rustc`/`z3`/`verilator`/`yosys`/SHA provenance logging.
+
+## 0.3.1 (2026-12-13)
+
+- Upgraded pinned `svlang` / `svlang-model` / `svlang-lint` dependencies to `0.10.1`.
+- Promoted 32-bit `Ty::INT` locals receiving partial bit/part-select writes to `sc_dt::sc_int<32>` in `svcc-emit-sc`, guarded negative signed unpacked-array indices in `svcc-emit-sv`, and added wildcard `inside` care-masking and descending unpacked-array pattern ordering in `svcc-front-sv`.
+
 ## 0.3.0 (2026-12-12)
 
 - Upgraded pinned `svlang` / `svlang-model` / `svlang-lint` dependencies to `0.10.0`.

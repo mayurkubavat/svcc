@@ -385,7 +385,10 @@ endclass
     let sc_oop = ScEmitter::new()
         .emit(&ir_oop)
         .expect("ScEmitter emits 1800-2012 interface class and constraints");
-    assert!(sc_oop.contains("= 0;"), "missing pure virtual method:\n{sc_oop}");
+    assert!(
+        sc_oop.contains("= 0;"),
+        "missing pure virtual method:\n{sc_oop}"
+    );
     assert!(
         sc_oop.contains("public virtual IPacket"),
         "missing interface class inheritance:\n{sc_oop}"

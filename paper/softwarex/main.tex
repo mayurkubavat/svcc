@@ -100,7 +100,8 @@ HIFSuite~\cite{bombieri2010hifsuite}, a VHDL-to-SystemC framework~\cite{syed2013
 2026 bidirectional SystemC and Verilog translator~\cite{zheng2026bidir}, produce readable models
 but do not check their output against the source. Tools in the other direction, from SystemC to
 RTL~\cite{wu2023sccl,moiseev2019icsc}, solve a different problem. Language models are now asked to
-translate between C++ and HDLs~\cite{collini2024c2hlsc,lyu2026autoc2v}. Their output is another
+refactor C/C++ for high-level synthesis~\cite{collini2024c2hlsc} or translate C++ to
+Verilog~\cite{lyu2026autoc2v}. Their output is another
 source of unchecked translations.
 
 \code{svcc} pairs a converter with a translation validation~\cite{pnueli1998tv,necula2000tv} check
@@ -170,7 +171,7 @@ expression with the width and signedness rules of IEEE~1800-2023. \code{svcc-fro
 result to one typed module per parameter set in \code{svcc-ir}, and \code{svcc-emit-sc} writes one
 \code{SC\_MODULE} for each, with an explicit truncation wherever C++ would compute in a wider type.
 The input subset follows what synthesis tools accept~\cite{sutherland2014synth}, and the generated
-code is meant to stay inside the IEEE~1666.1 synthesizable subset~\cite{ieee1666_1_2016}, which no
+code is meant to stay inside the Accellera SystemC synthesizable subset~\cite{accellera2016synth}, which no
 tool checks. The input subset covers parameters, generate, hierarchy,
 functions, \code{case}, \code{casez} and \code{case inside}, loops, part selects, memories, packed
 structs and enums, and vectors wider than 64 bits. Clock-gating cells, clock buffers and inverters

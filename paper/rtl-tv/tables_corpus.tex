@@ -1,0 +1,91 @@
+%% Machine-generated from git/svcc/benchmarks/results/v032_stratified_summary.json (svcc v0.3.2).
+
+\begin{table}[t]
+\centering
+\caption{Per-repository compilation and formal translation-validation funnel across \nModules{} modules from \nCodeBases{} open-source hardware code bases (\code{svcc~\svccVersion{}}, 60~s convert cap, 30~s Z3 proof cap, 15~s Yosys cap). ``Invalid Top'' counts non-standalone parameterized templates and unconnected \code{interface} leaf modules rejected standalone by reference SV compilers~\cite{kubavat2026svlang}; every converted header compiled cleanly under \code{g++ -std=c++17} against SystemC~3.0.3 (0 compile errors, 0 crashes).}
+\label{tab:corpus-repos}
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}l r r r r r r r r r@{}}
+\toprule
+Repository & Modules & \shortstack{Invalid\\Top} & \shortstack{Valid\\Top} & \shortstack{Converted\\\& C++ OK} & \shortstack{Proved\\(\code{exit 0})} & \shortstack{Bounded\\(\code{exit 2})} & \shortstack{Fail / T.O.\\(\code{exit 1})} & \shortstack{Not Cov.\\(\code{exit 3})} & \shortstack{Yosys\\Proved} \\
+\midrule
+\code{axi} (PULP)           &   118 & 111 &     7 &     7 &   3 &  1 &  1 &   2 &   0 \\
+\code{basejump\_stl}        &   314 & 285 &    29 &    26 &  20 &  1 &  1 &   4 &   7 \\
+\code{biriscv}              &    46 &   4 &    42 &    36 &  28 &  3 &  5 &   0 &  16 \\
+\code{caliptra-rtl}         &   401 &  27 &   374 &   262 & 161 & 15 & 22 &  64 &  39 \\
+\code{common\_cells}        &   200 &   6 &   194 &   175 & 121 & 38 &  2 &  14 &  36 \\
+\code{cv32e40p}             &   123 &  11 &   112 &    97 &  55 &  7 &  8 &  27 &  16 \\
+\code{cv32e40x}             &    42 &  10 &    32 &    30 &  15 &  0 &  0 &  15 &   0 \\
+\code{cva6}                 &    84 &  68 &    16 &     7 &   3 &  0 &  0 &   4 &   0 \\
+\code{cvfpu}                &    12 &   3 &     9 &     9 &   3 &  0 &  3 &   3 &   0 \\
+\code{ibex}                 &    30 &   3 &    27 &    20 &   5 &  3 &  0 &  12 &   0 \\
+\code{opentitan}            &   615 &  35 &   580 &   417 & 206 & 20 & 13 & 178 &  38 \\
+\code{picorv32}             &    21 &   6 &    15 &     8 &   6 &  0 &  0 &   2 &   6 \\
+\code{scr1}                 &    38 &   1 &    37 &    29 &  22 &  0 &  3 &   4 &  13 \\
+\code{serv}                 &    73 &  41 &    32 &    25 &  13 &  2 &  4 &   6 &  11 \\
+\code{tech\_cells\_generic} &    12 &   0 &    12 &    10 &   8 &  0 &  2 &   0 &   8 \\
+\code{verilog-axi}          &    55 &   0 &    55 &    39 &  23 &  3 &  3 &  10 &  15 \\
+\midrule
+\textbf{Total}              & \textbf{2,184} & \textbf{611} & \textbf{1,573} & \textbf{1,197} & \textbf{692} & \textbf{93} & \textbf{67} & \textbf{345} & \textbf{205} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Stratification of \code{rtl-prove} results on the \nCorpusCompiled{} compiled open-source modules by (A)~paired sequential state depth (over the 785 modules completing Z3 register pairing within 30~s) and (B)~emitted SystemC clock topology.}
+\label{tab:corpus-strat}
+\footnotesize
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}l r r r r r r@{}}
+\toprule
+\multicolumn{7}{@{}l}{\textbf{Panel A: By Paired Sequential Register Count} (max proved: \textbf{\nCorpusMaxRegs{} registers})} \\
+\midrule
+Register Bucket & Paired & \shortstack{Proved\\(\code{exit 0})} & \shortstack{Bounded\\(\code{exit 2})} & \shortstack{Proof\\Rate} & \shortstack{Med. Z3\\(ms)} & \shortstack{P95 Z3\\(ms)} \\
+\midrule
+0 registers (combinational) & 367 & 332 & 35 & 90.5\% &  30.9 & 426.6 \\
+1--32 registers             & 404 & 346 & 58 & 85.6\% &  26.5 & 324.9 \\
+33--256 registers           &  13 &  13 &  0 & 100.0\% & 44.9 &  95.7 \\
+257--1,026 registers        &   1 &   1 &  0 & 100.0\% & 672.9 & 672.9 \\
+\midrule
+\multicolumn{7}{@{}l}{\textbf{Panel B: By Emitted SystemC Clock Topology} (across all \nCorpusCompiled{} compiled headers)} \\
+\midrule
+Clock Topology & Compiled & \shortstack{Proved\\(\code{exit 0})} & \shortstack{Bounded\\(\code{exit 2})} & \shortstack{Fail / T.O.\\(\code{exit 1})} & \shortstack{Not Cov.\\(\code{exit 3})} & \shortstack{Proved\\Share} \\
+\midrule
+0 clocks (pure combinational)             & 383 & 318 &  0 & 20 &  45 & 83.0\% \\
+1 root clock (incl. ICG $\to$ enable)     & 639 & 335 & 60 & 38 & 206 & 52.4\% \\
+$\ge 2$ clocks / multi-edge sequential    & 175 &  39 & 33 &  9 &  94 & 22.3\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Grouped taxonomy of non-converted modules (\nCorpusNonConverted{} of \nModules{}), \code{NotCovered} proof boundaries (\nCorpusNotCovered{} of \nCorpusCompiled{}), and \code{exit 1} outcomes (\nCorpusFail{} of \nCorpusCompiled{}; \textbf{0 behavioral counterexamples}).}
+\label{tab:corpus-taxonomy}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l r >{\raggedright\arraybackslash}X@{}}
+\toprule
+Stage \& Architectural Category & Modules & Representative Construct or Root Cause \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{A. Non-Converted Modules (\nCorpusNonConverted{} total: 222 parse/elab, 758 HDL-lowering, 7 timeout, 0 crashes)}} \\
+Non-standalone parameterized / interface tops & 611 & Placeholder defaults (\code{width\_p = -1}, \code{parameter type T = logic}) or unconnected SV \code{interface} ports \\
+Valid tops: synthesizable subset \& behavioral SV & 369 & Type-parameterized unpacked struct ports, partial array-port slices, \code{inout} pads, \code{initial}/task simulation code \\
+Resource timeout (60~s per-module cap) &   7 & Large top-level SoC wrappers exceeding 60~s elaboration budget (\textbf{0} compiler panics/crashes) \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{B. Compiled Modules Outside Proof Model (\code{NotCovered}, \code{exit 3}: \nCorpusNotCovered{} total)}} \\
+Embedded 4-state \code{\$isunknown} / \code{initial} SVA & 175 & \code{ASSERT\_INIT} or \code{\$isunknown} checks retained in reference SV netlist lowering \\
+Multi-clock / memory-init / latch Btor2 limits &  99 & Unaligned multi-clock domains, array-initialized RAMs, or non-canonical async-reset templates \\
+C++ lifter subset boundaries (\code{hdl\_lift}) &  49 & Signal accessed alongside its shadow copy in sequential blocks, or unbounded \code{sc\_big} shift range \\
+Multi-delta self-triggering bit-tree \code{SC\_METHOD} &  22 & Merged packed-tree drivers (e.g., \code{prim\_max\_tree}, \code{cc\_lzc}) caught by live-in Condition~\eqref{eq:noselfread} \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{C. Compiled Modules Returning \code{exit 1} (\nCorpusFail{} total; 0 SMT counterexamples)}} \\
+Z3 solver timeout (30~s \code{QF\_BV} cap) &  55 & Wide datapath/multiplier/FIFO inductive step \code{Inconclusive} within 30~s \\
+Sink / monitor module with zero output ports &   6 & Debug/sink modules (\code{unread}, \code{serv\_debug}, \code{axi\_dumper}) having no outputs to compare \\
+\code{initial}-block start-value or nested-local check &   6 & 3 modules relying on dropped \code{initial} state values; 3 with shadowed local types in \code{svcc-emit-sv} \\
+\textbf{Behavioral output or UB counterexample} & \textbf{0} & \textbf{Zero compiled modules exhibited an output or UB mismatch against source RTL} \\
+\bottomrule
+\end{tabularx}
+\end{table}

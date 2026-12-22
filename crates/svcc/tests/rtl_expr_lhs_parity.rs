@@ -390,7 +390,12 @@ module array_dyn_slice_z3 (
     assign elem3 = arr[3];
 endmodule
 "#;
-    assert_proved("SV-10.4.2-ARRAY-DYN-SLICE-NBA", sv_z3, "array_dyn_slice_z3", 4);
+    assert_proved(
+        "SV-10.4.2-ARRAY-DYN-SLICE-NBA",
+        sv_z3,
+        "array_dyn_slice_z3",
+        4,
+    );
 }
 
 // =========================================================================
@@ -916,12 +921,9 @@ endmodule
     )
     .expect("sv_rtl_to_sc wide_div_mod_unit");
 
-    let (hpp_pow, _) = svcc::sv_rtl_to_sc(
-        "wide_pow_unit.sv",
-        sv_pow,
-        &["wide_pow_unit".to_string()],
-    )
-    .expect("sv_rtl_to_sc wide_pow_unit");
+    let (hpp_pow, _) =
+        svcc::sv_rtl_to_sc("wide_pow_unit.sv", sv_pow, &["wide_pow_unit".to_string()])
+            .expect("sv_rtl_to_sc wide_pow_unit");
 
     let main_cpp = r#"
 #include <systemc>

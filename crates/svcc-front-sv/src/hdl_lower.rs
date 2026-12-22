@@ -1048,10 +1048,13 @@ impl<'a> Lowerer<'a> {
                     self.note(item.loc, "assertion or clocking construct skipped");
                 }
                 ElabItemKind::TaskDecl => {}
-                ElabItemKind::GateInst | ElabItemKind::UdpInst | ElabItemKind::NetAlias => {
+                ElabItemKind::GateInst
+                | ElabItemKind::UdpInst
+                | ElabItemKind::NetAlias
+                | ElabItemKind::SpecifyBlock => {
                     self.err(
                         item.loc,
-                        "gate primitives, UDPs and net aliases are not supported",
+                        "gate primitives, UDPs, net aliases and specify blocks are not supported",
                     );
                 }
             }
@@ -1129,6 +1132,35 @@ impl<'a> Lowerer<'a> {
         nm
     }
 
+    fn add_array_glue(
+        &mut self,
+        base: &str,
+        ty: Ty,
+        scalar: bool,
+        dims: Vec<u32>,
+        dim_bounds: Vec<(i128, i128)>,
+    ) -> String {
+        let nm = self.m.unique(base);
+        self.m.sigs.insert(
+            nm.clone(),
+            SigInfo {
+                ty,
+                scalar,
+                dims: dims.clone(),
+                dim_bounds,
+                is_input: false,
+            },
+        );
+        self.m.signals.push(hdl::Signal {
+            name: nm.clone(),
+            ty,
+            scalar,
+            dims,
+            init: None,
+        });
+        nm
+    }
+
     /// Marks a glue signal as deliberately constant 0 (an unconnected input).
     fn tie_off(&mut self, name: &str, ty: Ty) {
         if let Some(s) = self.m.signals.iter_mut().find(|s| s.name == name) {
@@ -1201,20 +1233,157 @@ impl<'a> Lowerer<'a> {
                     ExprKind::Symbol(sid) => self.sym_name(*sid, &ctx, pc.loc),
                     _ => None,
                 });
-                let ok = target
-                    .as_ref()
-                    .and_then(|n| self.m.sigs.get(n))
-                    .is_some_and(|i| {
-                        i.dims == pdims
-                            && Some(i.ty) == ity(elem)
-                            && i.scalar == (psym.packed_bounds.is_none() && i.ty == Ty::BIT)
-                    });
-                match (target, ok) {
-                    (Some(sig), true) => conns.push(Conn {
-                        port: sanitize(&psym.name),
-                        sig,
-                        elem: Vec::new(),
-                    }),
+                let sinfo = target.as_ref().and_then(|n| self.m.sigs.get(n)).cloned();
+                let ok = sinfo.as_ref().is_some_and(|i| {
+                    i.dims == pdims
+                        && Some(i.ty) == ity(elem)
+                        && i.scalar == (psym.packed_bounds.is_none() && i.ty == Ty::BIT)
+                });
+                match (target, sinfo, ok) {
+                    (Some(sig), Some(info), true) => {
+                        let same_dirs = info.dim_bounds.len() == dims.len()
+                            && info
+                                .dim_bounds
+                                .iter()
+                                .zip(dims.iter())
+                                .all(|(&(al, ar), &(pl, pr))| (al > ar) == (pl > pr));
+                        if same_dirs {
+                            conns.push(Conn {
+                                port: sanitize(&psym.name),
+                                sig,
+                                elem: Vec::new(),
+                            });
+                        } else {
+                            // IEEE 1800-2023 §23.3.3.6: unpacked array port connections map
+                            // elements left-to-right in declared index order. Reorder mixed-
+                            // direction dimensions through a glue array signal.
+                            let is_in = matches!(
+                                psym.kind,
+                                SymbolKind::Port {
+                                    dir: PortDir::Input,
+                                    ..
+                                }
+                            );
+                            let glue = self.add_array_glue(
+                                &format!("{inst_name}_{}_rev", sanitize(&psym.name)),
+                                info.ty,
+                                info.scalar,
+                                pdims.clone(),
+                                dims.clone(),
+                            );
+                            let (dst_sig, src_sig) = if is_in {
+                                (glue.clone(), sig)
+                            } else {
+                                (sig, glue.clone())
+                            };
+                            let mut locals = Vec::new();
+                            let mut loop_vars = Vec::with_capacity(pdims.len());
+                            let mut proc_used: HashSet<String> = self.m.used.clone();
+                            let mut dst_idx = Vec::new();
+                            let mut src_idx = Vec::new();
+                            for (k, (&len, (&(al, ar), &(pl, pr)))) in pdims
+                                .iter()
+                                .zip(info.dim_bounds.iter().zip(dims.iter()))
+                                .enumerate()
+                            {
+                                let base = format!("_i{k}");
+                                let mut vname = base.clone();
+                                let mut n = 2usize;
+                                while !proc_used.insert(vname.clone()) {
+                                    vname = format!("{base}_{n}");
+                                    n += 1;
+                                }
+                                loop_vars.push(vname.clone());
+                                locals.push(LocalVar {
+                                    name: vname.clone(),
+                                    ty: Ty::INT,
+                                });
+                                let var = Expr::Local {
+                                    name: vname,
+                                    ty: Ty::INT,
+                                };
+                                dst_idx.push(var.clone());
+                                if (al > ar) == (pl > pr) {
+                                    src_idx.push(var);
+                                } else {
+                                    src_idx.push(bin(
+                                        BinOp::Sub,
+                                        Expr::konst(Ty::INT, (len - 1) as u64),
+                                        var,
+                                        Ty::INT,
+                                    ));
+                                }
+                            }
+                            let mut body = vec![Stmt::Assign {
+                                lhs: Lval {
+                                    base: LvBase::Elem {
+                                        name: dst_sig,
+                                        idx: dst_idx,
+                                        ty: info.ty,
+                                    },
+                                    sel: None,
+                                },
+                                rhs: Expr::Elem {
+                                    name: src_sig,
+                                    idx: src_idx,
+                                    ty: info.ty,
+                                },
+                                nonblocking: false,
+                            }];
+                            for (&len, vname) in pdims.iter().zip(loop_vars.iter()).rev() {
+                                let var = || Expr::Local {
+                                    name: vname.clone(),
+                                    ty: Ty::INT,
+                                };
+                                let set = |rhs: Expr| Stmt::Assign {
+                                    lhs: Lval {
+                                        base: LvBase::Local {
+                                            name: vname.clone(),
+                                            ty: Ty::INT,
+                                        },
+                                        sel: None,
+                                    },
+                                    rhs,
+                                    nonblocking: false,
+                                };
+                                body = vec![Stmt::For {
+                                    init: vec![set(Expr::konst(Ty::INT, 0))],
+                                    cond: bin(
+                                        BinOp::Lt,
+                                        var(),
+                                        Expr::konst(Ty::INT, len as u64),
+                                        Ty::BIT,
+                                    ),
+                                    step: vec![set(bin(
+                                        BinOp::Add,
+                                        var(),
+                                        Expr::konst(Ty::INT, 1),
+                                        Ty::INT,
+                                    ))],
+                                    body,
+                                }];
+                            }
+                            let pname = self
+                                .m
+                                .unique(&format!("arr_port_{inst_name}_{}", sanitize(&psym.name)));
+                            let macro_expansion = self.macro_exp(pc.loc);
+                            self.m.processes.push(Process {
+                                name: pname,
+                                kind: ProcKind::Comb,
+                                locals,
+                                body,
+                                merged_from: 1,
+                                line: pc.loc.line,
+                                column: pc.loc.column,
+                                macro_expansion,
+                            });
+                            conns.push(Conn {
+                                port: sanitize(&psym.name),
+                                sig: glue,
+                                elem: Vec::new(),
+                            });
+                        }
+                    }
                     _ => self.err(
                         pc.loc,
                         format!(
@@ -1501,7 +1670,15 @@ impl<'a> Lowerer<'a> {
         for p in &mut self.m.processes {
             if let ProcKind::Seq { edges } = &mut p.kind {
                 for e in edges {
-                    e.sig = resolve(&e.sig);
+                    let target = resolve(&e.sig);
+                    if self
+                        .m
+                        .sigs
+                        .get(&target)
+                        .is_some_and(|i| i.scalar && i.ty == Ty::BIT)
+                    {
+                        e.sig = target;
+                    }
                 }
             }
         }
@@ -1570,7 +1747,7 @@ impl<'a> Lowerer<'a> {
             let all_ctrl = edges.iter().all(is_ctrl);
             for e in edges {
                 if all_ctrl || !is_ctrl(e) {
-                    uses.push((e.sig.clone(), format!("the block at line {}", p.line)));
+                    uses.push((resolve(&e.sig), format!("the block at line {}", p.line)));
                 }
             }
         }
@@ -2204,11 +2381,26 @@ impl<'a> Lowerer<'a> {
                 );
             }
             "always_comb" | "always_latch" => {
-                // Nonblocking assignments are legal in latch and combinational blocks; they
-                // update after the block, which is what a signal write does.
+                // Nonblocking assignments are allowed for latch outputs (e.g. `always_latch`),
+                // provided the NBA target is not also read in the same combinational block.
                 ctx.allow_nba = true;
                 let mut body = Vec::new();
                 self.stmt(item.tree, first, &mut ctx, &mut body);
+                let nba = nba_write_sigs(&body);
+                if !nba.is_empty() {
+                    let reads = read_sigs(&body);
+                    let mut clash: Vec<String> = nba.intersection(&reads).cloned().collect();
+                    clash.sort();
+                    if let Some(sig) = clash.first() {
+                        self.err(
+                            item.loc,
+                            format!(
+                                "nonblocking assignment to '{sig}' that is also read in the same combinational block is not supported"
+                            ),
+                        );
+                        return;
+                    }
+                }
                 self.push_proc(item, ProcKind::Comb, ctx, body, "comb");
             }
             "always_ff" | "always" => {
@@ -2251,10 +2443,26 @@ impl<'a> Lowerer<'a> {
                     ctx.allow_nba = true;
                     let mut body = Vec::new();
                     self.stmt(item.tree, body_node, &mut ctx, &mut body);
+                    let nba = nba_write_sigs(&body);
+                    if !nba.is_empty() {
+                        let reads = read_sigs(&body);
+                        let mut clash: Vec<String> = nba.intersection(&reads).cloned().collect();
+                        clash.sort();
+                        if let Some(sig) = clash.first() {
+                            self.err(
+                                item.loc,
+                                format!(
+                                    "nonblocking assignment to '{sig}' that is also read in the same combinational block is not supported"
+                                ),
+                            );
+                            return;
+                        }
+                    }
                     self.push_proc(item, ProcKind::Comb, ctx, body, "comb");
                     return;
                 }
                 let mut edges = Vec::new();
+                let mut edge_sources: Vec<HashSet<String>> = Vec::new();
                 for ev in flat {
                     let toks = own_toks(t, ev);
                     let pos = if toks.contains(&"posedge") {
@@ -2278,15 +2486,24 @@ impl<'a> Lowerer<'a> {
                         continue;
                     };
                     match e {
-                        Expr::Sig { name, ty } if ty.w == 1 => edges.push(Edge {
-                            sig: name,
-                            posedge: pos,
-                            is_async_ctrl: false,
-                        }),
+                        Expr::Sig { name, ty }
+                            if ty == Ty::BIT
+                                && self.m.sigs.get(&name).is_some_and(|i| i.scalar) =>
+                        {
+                            let mut srcs = HashSet::new();
+                            srcs.insert(name.clone());
+                            edge_sources.push(srcs);
+                            edges.push(Edge {
+                                sig: name,
+                                posedge: pos,
+                                is_async_ctrl: false,
+                            });
+                        }
                         other => {
                             // An edge on an expression (a struct member, one bit of a
-                            // vector, ...): drive a 1-bit helper signal with it and
-                            // trigger on that. A wider expression triggers on its bit 0.
+                            // vector, `[0:0]` vector, `~rst_n`, ...): drive a 1-bit `bool`
+                            // helper signal with it and trigger on that. A wider expression
+                            // triggers on its bit 0.
                             let bit = if other.ty().w == 1 {
                                 coerce(other, Ty::BIT)
                             } else {
@@ -2297,6 +2514,13 @@ impl<'a> Lowerer<'a> {
                                     ty: Ty::BIT,
                                 }
                             };
+                            let mut srcs = HashSet::new();
+                            bit.walk(&mut |x| {
+                                if let Expr::Sig { name, .. } | Expr::Elem { name, .. } = x {
+                                    srcs.insert(name.clone());
+                                }
+                            });
+                            edge_sources.push(srcs);
                             // One helper per distinct expression, so blocks triggered by
                             // the same expression share a trigger and can be merged.
                             let key = format!("{bit:?}");
@@ -2348,8 +2572,9 @@ impl<'a> Lowerer<'a> {
                 let mut body = Vec::new();
                 self.stmt(item.tree, body_node, &mut ctx, &mut body);
                 let reads = read_sigs(&body);
-                for e in &mut edges {
-                    e.is_async_ctrl = reads.contains(&e.sig);
+                for (e, srcs) in edges.iter_mut().zip(edge_sources.iter()) {
+                    e.is_async_ctrl =
+                        reads.contains(&e.sig) || srcs.iter().any(|s| reads.contains(s));
                 }
                 self.push_proc(item, ProcKind::Seq { edges }, ctx, body, "ff");
             }
@@ -3323,8 +3548,7 @@ impl<'a> Lowerer<'a> {
             let r = rest.trim_start();
             r.starts_with(">>") || r.starts_with("<<")
         });
-        if is_stream_lhs && (op == "=" || op == "<=")
-        {
+        if is_stream_lhs && (op == "=" || op == "<=") {
             let Some(rn) = rhs_n else { return };
             let slhs = self.with_binder(ctx, &mut arena, |b| b.bind_streaming_lhs(tree, lhs_n));
             let Some(slhs) = slhs else { return };
@@ -3559,19 +3783,50 @@ impl<'a> Lowerer<'a> {
                     ctx.locals.pop();
                     names.push(n);
                 }
-                let idx: Vec<Expr> = names
+                let lhs_idx: Vec<Expr> = names
                     .iter()
                     .map(|n| Expr::Local {
                         name: n.clone(),
                         ty: Ty::INT,
                     })
                     .collect();
+                // IEEE 1800-2023 §7.6: unpacked array assignment maps elements left-to-right in
+                // declared index order. When a dimension's ascending/descending direction differs
+                // between LHS and RHS, reverse the normalized flat index `i -> (len - 1) - i`.
+                let rhs_idx: Vec<Expr> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(k, n)| {
+                        let var = Expr::Local {
+                            name: n.clone(),
+                            ty: Ty::INT,
+                        };
+                        let l_desc = linfo
+                            .dim_bounds
+                            .get(k)
+                            .is_some_and(|&(l, r)| l > r);
+                        let r_desc = rinfo
+                            .dim_bounds
+                            .get(k)
+                            .is_some_and(|&(l, r)| l > r);
+                        if l_desc == r_desc {
+                            var
+                        } else {
+                            bin(
+                                BinOp::Sub,
+                                Expr::konst(Ty::INT, (linfo.dims[k] - 1) as u64),
+                                var,
+                                Ty::INT,
+                            )
+                        }
+                    })
+                    .collect();
                 let mut body = vec![Stmt::Assign {
-                    lhs: elem(&lname, idx.clone(), linfo.ty),
+                    lhs: elem(&lname, lhs_idx, linfo.ty),
                     rhs: coerce(
                         Expr::Elem {
                             name: rname,
-                            idx,
+                            idx: rhs_idx,
                             ty: rinfo.ty,
                         },
                         linfo.ty,
@@ -3850,7 +4105,10 @@ impl<'a> Lowerer<'a> {
                     })
                 }
                 UnpackedRoot::Local(lid) => {
-                    let (name, ty) = ctx.local_unpacked_structs.get(&(*lid, full_path)).cloned()?;
+                    let (name, ty) = ctx
+                        .local_unpacked_structs
+                        .get(&(*lid, full_path))
+                        .cloned()?;
                     Some(Lval {
                         base: LvBase::Local { name, ty },
                         sel: None,
@@ -3951,7 +4209,9 @@ impl<'a> Lowerer<'a> {
                     let Some(frhs) = field_rhs else {
                         self.err(
                             loc,
-                            format!("missing field '{fname}' in unpacked struct assignment pattern"),
+                            format!(
+                                "missing field '{fname}' in unpacked struct assignment pattern"
+                            ),
                         );
                         return;
                     };
@@ -4152,9 +4412,9 @@ impl<'a> Lowerer<'a> {
         if !contains_pow_expr(t, node) {
             let mut arena = ExprArena::new();
             let b = match ctx_ty {
-                Some(ct) => {
-                    self.with_binder(ctx, &mut arena, |b| b.bind_with_context(tree, node, ct.w, ct.s))
-                }
+                Some(ct) => self.with_binder(ctx, &mut arena, |b| {
+                    b.bind_with_context(tree, node, ct.w, ct.s)
+                }),
                 None => self.with_binder(ctx, &mut arena, |b| b.bind_self(tree, node)),
             }?;
             let e = self.conv(&arena, b, ctx)?;
@@ -4275,7 +4535,10 @@ impl<'a> Lowerer<'a> {
                     },
                     "!" => lnot(truth(self.lower_pow_node(tree, an, None, ctx)?)),
                     _ => {
-                        self.err(loc, format!("unsupported unary operator '{op}' around '**'"));
+                        self.err(
+                            loc,
+                            format!("unsupported unary operator '{op}' around '**'"),
+                        );
                         return None;
                     }
                 };
@@ -4828,6 +5091,28 @@ impl<'a> Lowerer<'a> {
                     | B::Le
                     | B::Gt
                     | B::Ge => {
+                        if matches!(op, B::CaseEq | B::CaseNeq) {
+                            let lhs_st = expr_unknown_status(a, *lhs);
+                            let rhs_st = expr_unknown_status(a, *rhs);
+                            match (lhs_st, rhs_st) {
+                                (UnknownStatus::Known2State, UnknownStatus::Known2State) => {}
+                                (UnknownStatus::DefiniteUnknown, UnknownStatus::Known2State)
+                                | (UnknownStatus::Known2State, UnknownStatus::DefiniteUnknown) => {
+                                    // In 2-state lowering, a 2-state expression can never
+                                    // case-equal an expression guaranteed to contain literal x/z
+                                    // bits (IEEE 1800-2023 §11.4.6).
+                                    let v = if matches!(op, B::CaseNeq) { 1 } else { 0 };
+                                    return Some(Expr::konst(ty, v));
+                                }
+                                _ => {
+                                    self.err(
+                                        loc,
+                                        "4-state case equality with ambiguous or dual-sided x/z bits is not supported in 2-state lowering",
+                                    );
+                                    return None;
+                                }
+                            }
+                        }
                         let (lt, rt) = (l.ty(), r.ty());
                         let ct = Ty::new(lt.w.max(rt.w), lt.s && rt.s);
                         let negate = matches!(op, B::WildNeq);
@@ -5201,6 +5486,13 @@ impl<'a> Lowerer<'a> {
                 self.err(
                     loc,
                     "assignment patterns with non-constant members are not supported",
+                );
+                None
+            }
+            ExprKind::Tagged { .. } | ExprKind::Matches { .. } => {
+                self.err(
+                    loc,
+                    "tagged union expressions and pattern matching are not supported",
                 );
                 None
             }
@@ -5589,6 +5881,158 @@ fn keys_overlap(a: &str, b: &str) -> bool {
 }
 
 /// Names of the plain signals a statement list reads.
+fn nba_write_sigs(stmts: &[Stmt]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    walk_stmts(stmts, &mut |s| {
+        if let Stmt::Assign {
+            lhs,
+            nonblocking: true,
+            ..
+        } = s
+        {
+            match &lhs.base {
+                LvBase::Sig { name, .. } | LvBase::Elem { name, .. } => {
+                    out.insert(name.clone());
+                }
+                LvBase::Local { .. } => {}
+            }
+        }
+    });
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnknownStatus {
+    Known2State,
+    DefiniteUnknown,
+    PossibleUnknown,
+}
+
+fn expr_unknown_status(a: &ExprArena, id: ExprId) -> UnknownStatus {
+    let node = a.get(id);
+    if let Some(cv) = &node.cval {
+        return if cv.known() {
+            UnknownStatus::Known2State
+        } else {
+            UnknownStatus::DefiniteUnknown
+        };
+    }
+    let any_unknown_to_possible = |kids: &[ExprId]| -> UnknownStatus {
+        if kids
+            .iter()
+            .any(|&k| expr_unknown_status(a, k) != UnknownStatus::Known2State)
+        {
+            UnknownStatus::PossibleUnknown
+        } else {
+            UnknownStatus::Known2State
+        }
+    };
+    match &node.kind {
+        ExprKind::Const(cv) => {
+            if cv.known() {
+                UnknownStatus::Known2State
+            } else {
+                UnknownStatus::DefiniteUnknown
+            }
+        }
+        ExprKind::UnbasedUnsized(_) => UnknownStatus::PossibleUnknown,
+        ExprKind::Symbol(_) | ExprKind::Local(_) => UnknownStatus::Known2State,
+        ExprKind::Concat(parts) => {
+            let mut has_possible = false;
+            for &p in parts {
+                match expr_unknown_status(a, p) {
+                    UnknownStatus::DefiniteUnknown => return UnknownStatus::DefiniteUnknown,
+                    UnknownStatus::PossibleUnknown => has_possible = true,
+                    UnknownStatus::Known2State => {}
+                }
+            }
+            if has_possible {
+                UnknownStatus::PossibleUnknown
+            } else {
+                UnknownStatus::Known2State
+            }
+        }
+        ExprKind::Replicate { count, expr } => {
+            if *count == 0 {
+                UnknownStatus::Known2State
+            } else {
+                expr_unknown_status(a, *expr)
+            }
+        }
+        ExprKind::CastSign { arg, .. } | ExprKind::CastFourState { arg, .. } => {
+            expr_unknown_status(a, *arg)
+        }
+        ExprKind::SysCall {
+            func: SysFunc::Signed | SysFunc::Unsigned,
+            args,
+        } if args.len() == 1 => expr_unknown_status(a, args[0]),
+        ExprKind::Resize { arg, width, .. } => {
+            let st = expr_unknown_status(a, *arg);
+            if st == UnknownStatus::Known2State {
+                UnknownStatus::Known2State
+            } else if ity(&a.get(*arg).ty).is_some_and(|at| *width >= at.w) {
+                st
+            } else {
+                UnknownStatus::PossibleUnknown
+            }
+        }
+        ExprKind::Unary { arg, .. } => any_unknown_to_possible(&[*arg]),
+        ExprKind::Binary { lhs, rhs, .. } => any_unknown_to_possible(&[*lhs, *rhs]),
+        ExprKind::Cond {
+            cond,
+            then_val,
+            else_val,
+        } => any_unknown_to_possible(&[*cond, *then_val, *else_val]),
+        ExprKind::Inside { expr, items } => {
+            if expr_unknown_status(a, *expr) != UnknownStatus::Known2State {
+                return UnknownStatus::PossibleUnknown;
+            }
+            for it in items {
+                match it {
+                    InsideItem::Single(e) => {
+                        if expr_unknown_status(a, *e) != UnknownStatus::Known2State {
+                            return UnknownStatus::PossibleUnknown;
+                        }
+                    }
+                    InsideItem::Range(lo, hi) => {
+                        if expr_unknown_status(a, *lo) != UnknownStatus::Known2State
+                            || expr_unknown_status(a, *hi) != UnknownStatus::Known2State
+                        {
+                            return UnknownStatus::PossibleUnknown;
+                        }
+                    }
+                }
+            }
+            UnknownStatus::Known2State
+        }
+        ExprKind::Member { base, .. } | ExprKind::PartSelect { base, .. } => {
+            any_unknown_to_possible(&[*base])
+        }
+        ExprKind::BitSelect { base, index, .. } | ExprKind::ArrayIndex { base, index, .. } => {
+            any_unknown_to_possible(&[*base, *index])
+        }
+        ExprKind::IndexedPartSelect { base, base_idx, .. } => {
+            any_unknown_to_possible(&[*base, *base_idx])
+        }
+        ExprKind::SysCall { args, .. } | ExprKind::FuncCall { args, .. } => {
+            any_unknown_to_possible(args)
+        }
+        ExprKind::AssignPattern(items) => {
+            if items
+                .iter()
+                .any(|(_, e)| expr_unknown_status(a, *e) != UnknownStatus::Known2State)
+            {
+                UnknownStatus::PossibleUnknown
+            } else {
+                UnknownStatus::Known2State
+            }
+        }
+        ExprKind::Sampled { .. } | ExprKind::Tagged { .. } | ExprKind::Matches { .. } => {
+            UnknownStatus::PossibleUnknown
+        }
+    }
+}
+
 fn read_sigs(stmts: &[Stmt]) -> HashSet<String> {
     let mut out = HashSet::new();
     let on_expr = |e: &Expr, out: &mut HashSet<String>| {

@@ -60,10 +60,11 @@ the value C++ gives it:
 - a value is truncated only where the C++ constructs or assigns a narrower object;
 - `sc_biguint` / `sc_bigint` arithmetic is exact, as in SystemC;
 - `.write` in an edge-triggered method is a nonblocking assignment; in a level-sensitive
-  method it stands for a blocking assignment only if the method never reads that signal,
-  and a method that does is rejected;
-- a level-sensitive method must be sensitive to every signal it reads, directly or through
-  the functions it calls.
+  method it stands for a blocking assignment only if the method never reads the prior-delta
+  value of any bit or element that it also writes (directly or via copy-out of a local
+  alias), and a method that does is rejected;
+- a level-sensitive method must be sensitive to every live-in signal or array element it
+  reads, directly or through the functions it calls.
 
 The result is written as SystemVerilog in which every operator result is self-determined
 and every width change is explicit (`svcc_emit_sv::hdl_emit`), so that SystemVerilog's own
@@ -80,9 +81,10 @@ outside the vector, an array index outside the array. Conditions an interval ana
 proves false are dropped; the rest go to the solver under the `?:`, `&&`, `||` and `if`
 that guard them. So a guard the generator forgot is found as a counterexample, not assumed.
 
-Behaviour the standard leaves to the implementation is fixed as every supported compiler
-has it and as C++20 defines it: conversion to a narrower signed type wraps, `>>` of a
-negative value is an arithmetic shift.
+Behaviour the standard leaves to the implementation is fixed as every supported LP64
+two's-complement compiler has it and as C++20 defines it: conversion to a narrower signed
+type wraps, and `>>` of a negative value is an arithmetic shift (`(-2LL >> 1) == -1LL`,
+enforced at compile time by `static_assert` in `rtl-cosim` and `systemc_semantics_probe.cpp`).
 
 This is how the C2RTL gate found a real defect in a benchmark golden model:
 `uint32_t prod = a * b;` with `uint16_t` operands multiplies in `int` and overflows for
@@ -132,17 +134,25 @@ design, could be wrong:
 
 ## Evidence for the gate itself
 
-- At main 00c80f0 (v0.1.1), `scripts/rtl_prove.sh` covers 50 designs: 45 are proved by
-  induction for both the lowering and the generated C++, none is only bounded, and 5 are
-  NOT COVERED (more than one clock, or a form the reader does not model). Measured on Linux
-  x86_64 with Z3 5.4.1; journal entry M6.1-rtl-prove-main.
-- At an earlier commit, the 42 designs then in the set passed `rtl-cosim` against SystemC
-  3.0.3 and Verilator (macOS arm64). `rtl-cosim` has not been re-run on all 50 at 00c80f0.
+- At `v0.3.2` (`svlang 0.10.1`), `scripts/rtl_prove.sh` covers all 50 repository designs
+  (`testdata/rtl`: 24, `benchmarks/scav_compare/probes`: 18, `benchmarks/corpus/13..20`: 8):
+  **50 of 50** are proved by induction for both the lowering and the generated C++ (`0`
+  bounded only, `0` not covered, `0` failed), including latch-based clock-gating cells
+  (`clock_gating.sv`, `clock_vector.sv`), multi-clock/divider edges (`edges_misc.sv`),
+  multi-dimensional array ports (`array_ports.sv`), partial unpacked-array drivers
+  (`array_elems.sv`), and wide replication (`{75{d, le}}`).
+- All 24 `testdata/rtl/*.sv` designs pass `rtl-cosim` against Accellera SystemC 3.0.3 and
+  Verilator (`scripts/rtl_cosim.sh`, step 8 of `scripts/check.sh`).
+- `benchmarks/formal_gate/yosys_oracle.py` cross-checks raw SystemVerilog against
+  `svcc-front-sc`-lifted C++ via external `Yosys 0.71+` (`read_verilog -sv`, `write_btor`,
+  `equiv_induct`), eliminating both `svlang` and `svcc-equiv` on the Yosys-accepted subset.
 - 8 of 8 golden models pass `prove-sec` with `ProvedInductive`.
 - Negative tests in `crates/svcc/tests/formal_gates.rs`: the two historical width bugs, a
-  dropped sign conversion, an unguarded division, a missing sensitivity entry, a wrong
-  latency, a datapath bug in the RTL, a golden model with promoted-multiplication overflow,
-  and C++ outside the subset. Each must fail.
+  dropped sign conversion, an unguarded division, a missing sensitivity entry, a
+  combinational live-in prior-delta self-read (`assign y = t, t = ~a;` in one `SC_METHOD`),
+  a missing partial-array sensitivity entry, a wrong latency, a datapath bug in the RTL, a
+  golden model with promoted-multiplication overflow, and C++ outside the subset. Each must
+  fail.
 - Mutation check, `benchmarks/formal_gate/mutate.py`: see the next section.
 
 ## Mutation check
@@ -179,33 +189,23 @@ How to read it, and what it does not show:
   assignment between `sc_int` and `sc_uint` that C++ finds ambiguous). A header has to
   compile for a proof about it to mean anything; `rtl-cosim` checks that.
 
-## Coverage after the stress-run changes
+## Coverage of extended emitter forms (`v0.2.0`–`v0.3.2`)
 
-The stress run on real designs added emitter forms and four corpus designs. Measured on the
-branch that integrated them, before the clock-gating work (46 designs: 20 in `testdata/rtl`,
-18 probes, 8 benchmark designs). The current totals are in the previous section.
-
-| Outcome | Designs |
-| :--- | :--- |
-| Proved by induction, lowering and generated C++ | 43 |
-| NOT COVERED: more than one clock or a computed clock | `array_elems`, `edges_misc` |
-| NOT COVERED: multi-dimensional array port | `array_ports` |
-
-How the reader treats each new form:
+How the C++ reader and inductive proof treat the extended forms introduced by open-source
+corpus stress testing (`50/50` repository suite proved inductively):
 
 | Emitted form | Result |
 | :--- | :--- |
-| `sig.posedge_event()` / `negedge_event()` on an internal signal | read as an edge; proved when the Btor2 model takes the clocking, NOT COVERED when it reports several clocks. Since v0.1.1, `rtl2sc` converts a clock-gating cell, clock buffer or inverter into a clock enable on the root clock; a clock made by other logic is still rejected, because the SystemC would run it one delta cycle late. See `docs/rtl_subset.md`, Clock sources. The proof does not model delta-cycle scheduling, so a hand-written header that keeps a derived clock can pass it; use `rtl-cosim` for scheduling |
-| `sc_vector<sc_in<T>>` / `sc_vector<sc_out<T>>`, one dimension | proved, one output per element |
-| array ports with two or more dimensions | NOT COVERED |
-| lambda for replication of more than 16 copies into a vector over 64 bits | NOT COVERED (the lowering is still proved) |
-| per-bit loop for a dynamic range write, shift-based out-of-range read | proved |
-| module class name with a trailing `_` | proved |
+| `sig.posedge_event()` / `negedge_event()` and ICG / clock buffers | Latch-based ICG cells (`clock_gating.sv`, `clock_vector.sv`), clock buffers (`array_elems.sv`), and multi-clock waveforms (`edges_misc.sv`) are lowered to root-clock enables or multi-clock Btor2 models and proved by induction; non-ICG combinational derived clocks fail closed in `rtl2sc` |
+| `sc_vector<sc_in<T>>` / `sc_vector<sc_out<T>>` (1-D and multi-dimensional) | Proved element-by-element (`array_ports.sv`, `array_elems.sv`), with per-element live-in sensitivity checking |
+| Immediately-invoked fill lambda (`Ast::RepeatIife`) for wide replication (`>16` copies into `>64` bits) | Lifted and proved by induction (`edges_misc.sv`, `formal_gates.rs`) |
+| Per-bit loop for a dynamic range write, shift-based out-of-range read | Proved |
+| Module class name with a trailing `_` | Proved |
 
-The designs of the stress corpus itself live outside this repository and have not yet been
-put to the proof. Since 0.1.3 `rtl-prove` takes the same multi-file arguments as `rtl2sc`
-(more files, `-f`, `+incdir+`, `+define+`, `-G`); the reference netlist is built from those
-arguments by `svlang` alone.
+Since `0.1.3`, `rtl-prove` takes the same multi-file arguments as `rtl2sc` (more files,
+`-f`, `+incdir+`, `+define+`, `-G`); the reference netlist is built from those arguments by
+`svlang` alone, and `benchmarks/rtl_stress/run_stress.py` runs `rtl-prove` across the
+16-repository open-source RTL corpus.
 
 ## What is still only simulation evidence
 

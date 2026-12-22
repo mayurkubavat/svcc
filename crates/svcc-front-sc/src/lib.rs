@@ -116,11 +116,7 @@ impl CppAstExtractor for StructuralCppExtractor {
 
         for (line_no, cls_hdr, body, cls_macros) in scan_cpp_classes(source) {
             let (name, base) = parse_class_header(&cls_hdr);
-            if name.starts_with("svcc_clocking_")
-                || name.starts_with("svcc_sva_")
-                || name.starts_with("svcc_randc_")
-                || iface_names.contains(&name)
-            {
+            if is_svcc_runtime_helper(&name) || iface_names.contains(&name) {
                 continue;
             }
             if base.contains("covergroup") {
@@ -423,6 +419,30 @@ fn scan_cpp_classes(src: &str) -> Vec<(u32, String, String, Vec<MacroCallProvena
         i += 1;
     }
     out
+}
+
+/// Returns `true` for synthetic C++17 runtime/boundary/SVA/clocking helper templates and
+/// structs emitted by `svcc-emit-sc` so SC->IR lifting does not misclassify them as user UVM
+/// classes (including partial/explicit template specializations like `svcc_bit_width<bool>`).
+fn is_svcc_runtime_helper(name: &str) -> bool {
+    let base = name.split('<').next().unwrap_or(name).trim();
+    base.starts_with("svcc_clocking_")
+        || base.starts_with("svcc_sva_")
+        || base.starts_with("svcc_randc_")
+        || base.starts_with("svcc_has_")
+        || base.starts_with("svcc_is_")
+        || base.starts_with("svcc_logic_")
+        || base.starts_with("svcc_scalar_logic_")
+        || base.starts_with("svcc_rnm_")
+        || matches!(
+            base,
+            "svcc_bit_width"
+                | "svcc_fixed_array"
+                | "svcc_timeformat_cfg"
+                | "svcc_fmt_arg"
+                | "svcc_delta_sync_result"
+                | "svcc_boundary_phase_controller"
+        )
 }
 
 fn parse_class_header(hdr: &str) -> (String, String) {

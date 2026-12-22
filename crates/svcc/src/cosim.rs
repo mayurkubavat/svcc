@@ -186,7 +186,8 @@ pub fn harness_source(
 ) -> String {
     let mut memo = BTreeMap::new();
     clock_info(design, top, &mut memo);
-    // Only 1-bit scalar inputs can be driven as clocks; anything wider stays a data input.
+    // Only 1-bit non-array inputs (including `[0:0]` vectors) can be driven as clocks;
+    // anything wider stays a data input.
     let edges: BTreeMap<String, EdgeUse> = memo
         .get(&top.name)
         .map(|i| i.edges.clone())
@@ -195,7 +196,7 @@ pub fn harness_source(
         .filter(|(n, _)| {
             top.ports
                 .iter()
-                .any(|p| p.name == *n && p.ty.w == 1 && p.dims.is_empty() && sc_type(p) == "bool")
+                .any(|p| p.name == *n && p.ty.w == 1 && p.dims.is_empty())
         })
         .collect();
 
@@ -207,6 +208,9 @@ pub fn harness_source(
     );
     let _ = writeln!(s, "#include \"{dut_header}\"");
     let _ = writeln!(s, "#include \"Vref.h\"\n#include \"verilated.h\"\n");
+    s.push_str(
+        "static_assert(sizeof(int) == 4 && sizeof(long long) == 8 && (-2LL >> 1) == -1LL,\n              \"svcc requires LP64 two's-complement arithmetic >>\");\n",
+    );
     let _ = writeln!(s, "static uint64_t rng_state = {}ULL;", opts.seed | 1);
     s.push_str(
         "static uint64_t rnd() {\n  rng_state ^= rng_state >> 12; rng_state ^= rng_state << 25; rng_state ^= rng_state >> 27;\n  return rng_state * 0x2545F4914F6CDD1DULL;\n}\n",

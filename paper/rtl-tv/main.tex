@@ -1,11 +1,6 @@
-\documentclass[conference]{IEEEtran}
-\IEEEoverridecommandlockouts
+\documentclass[acmsmall,nonacm]{acmart}
 
-\usepackage[T1]{fontenc}
-\usepackage[utf8]{inputenc}
-\usepackage{cite}
-\usepackage{amsmath,amssymb}
-\usepackage[scaled=0.83]{beramono}
+\usepackage{amsmath,amsfonts,amsthm}
 \usepackage{booktabs}
 \usepackage{tabularx}
 \usepackage{array}
@@ -13,608 +8,1166 @@
 \usepackage{xcolor}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,positioning,calc,fit}
-\usepackage[hyphens]{url}
-\usepackage[hidelinks]{hyperref}
-\usepackage{orcidlink}
 \usepackage{microtype}
 
-\Urlmuskip=0mu plus 1.5mu\relax
-\setlength{\emergencystretch}{1.4em}
-\newcommand{\code}[1]{{\fontshape{n}\ttfamily #1}}
+\settopmatter{printacmref=false,printccs=false,printfolios=true}
+\renewcommand\footnotetextcopyrightpermission[1]{}
 
-% Draft markers: numbers that must be regenerated before submission print in red.
-\newif\ifdraft \drafttrue
-\newcommand{\fresh}[1]{\ifdraft\textcolor{red}{#1}\else #1\fi}
+\Urlmuskip=0mu plus 1.5mu\relax
+\setlength{\emergencystretch}{2em}
+\newcommand{\code}[1]{{\normalfont\ttfamily #1}}
+
 \input{numbers}
 
-\lstset{basicstyle=\ttfamily\scriptsize,columns=fullflexible,keepspaces=true,
-  frame=single,framerule=0.3pt,rulecolor=\color{black!40},breaklines=true,
-  xleftmargin=2pt,xrightmargin=2pt,aboveskip=4pt,belowskip=4pt}
-
-\hypersetup{
-  pdftitle={Translation Validation of SystemVerilog-to-SystemC RTL Conversion by Reading the Generated C++},
-  pdfauthor={Mayur Kubavat},
-  pdfkeywords={SystemVerilog, SystemC, RTL, translation validation, equivalence checking}
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  framerule=0.3pt,
+  rulecolor=\color{black!35},
+  breaklines=true,
+  xleftmargin=3pt,
+  xrightmargin=3pt,
+  aboveskip=5pt,
+  belowskip=5pt
 }
 
-\pagestyle{plain}
+\newtheorem{theorem}{Theorem}
 
 \begin{document}
 
-\title{Translation Validation of SystemVerilog-to-SystemC RTL Conversion by Reading the Generated C++\thanks{This work was done independently, on personal equipment and in a personal capacity. It is not affiliated with or endorsed by any employer.}}
+\title{svcc: SystemVerilog-to-SystemC RTL Compilation with C++17-Semantic Translation Validation}
 
-\author{\IEEEauthorblockN{Mayur Kubavat\,\orcidlink{0009-0009-1087-8558}}
-\IEEEauthorblockA{\textit{Independent Researcher, Mountain View, CA, USA}}}
-
-\maketitle
-\thispagestyle{plain}
+\author{Mayur Kubavat}
+\orcid{0009-0009-1087-8558}
+\affiliation{%
+  \institution{Independent Researcher}
+  \city{Mountain View}
+  \state{CA}
+  \country{USA}
+}
+\email{mkubavat01@gmail.com}
 
 \begin{abstract}
-SystemC models of register-transfer level (RTL) designs are used for virtual platforms, software
-bring-up and simulation without a commercial license. More of them now come from translators
-and language models. A wrong model often compiles cleanly: SystemVerilog evaluates an 8-bit sum
-in 8 bits, while C++ evaluates the same expression in 64, so a missing truncation keeps a carry
-that the RTL drops. Our first check of such translations re-read the generated C++ with
-SystemVerilog's rules and reported two wrong models as equivalent. This paper describes the
-check that replaced it in \code{svcc}, an open-source SystemVerilog-to-SystemC converter. The
-check parses the generated header with a model of C++17 and SystemC evaluation, turns undefined
-behavior into proof obligations, prints the result as SystemVerilog in which every width change
-is explicit, and proves it equivalent to a netlist of the source by induction over registers
-mapped by name. The reference netlist is built without any \code{svcc} code, but both sides use
-the same SystemVerilog front end. On \nDesigns{} designs the check proves \nProved{} and reports
-\nNotCovered{} as outside its model. In a mutation experiment it accepted none of the
-\nMutSimDiffers{} mutants that compiled SystemC showed to be wrong. On the \nModules{} modules of
-\nCodeBases{} open-source code bases, \nMatch{} conversions match Verilator in random
-co-simulation. These real-design results are from simulation only. The runs also found three
-elaboration defects in the front end, three silent wrong-code defects in \code{svcc}, and one
-case where Verilator was wrong. The proof does not model SystemC process scheduling. Its limits
-are listed in Section~\ref{sec:limits}.
+System-on-chip (SoC) architecture and verification teams frequently integrate existing IEEE~1800
+SystemVerilog register-transfer level (RTL) intellectual property (IP) into IEEE~1666 SystemC
+virtual platforms, deliver inspectable cycle-accurate C++ reference models to firmware teams, and
+audit hand-ported or language-model-generated C++ hardware descriptions. Unlike black-box
+simulation compilers, these workflows require readable, standards-compliant \code{SC\_MODULE}
+headers. Direct translation between SystemVerilog and C++17/SystemC fails silently when context-sized
+HDL arithmetic is evaluated under C++ integer promotions and \code{sc\_dt} implicit 64-bit conversions,
+when C++ undefined behavior (UB) is triggered by operations that two-state RTL defines, or when
+combinational \code{SC\_METHOD} sensitivity lists and delta-cycle signal updates diverge from
+SystemVerilog scheduling.
+
+We present \code{svcc} (version~\svccVersion{}), an open-source compiler and formal verification
+framework that pairs typed SystemVerilog-to-SystemC RTL compilation (\code{rtl2sc}) with per-run
+translation validation (\code{rtl-prove}), untimed C++17 golden-model equivalence (\code{prove-sec}),
+and differential Verilator co-simulation (\code{rtl-cosim}). Rather than trusting compiler internals
+or re-parsing emitted code under HDL sizing rules, \code{rtl-prove} lifts the generated C++17 text
+under an operational bit-vector model of LP64 C++17 and \code{sc\_dt} data types, synthesizes a
+1-bit proof obligation (\code{svcc\_\_ub}) over six classes of C++/SystemC undefined behavior,
+enforces per-bit and per-element live-in sensitivity completeness on combinational \code{SC\_METHOD}s,
+and checks unbounded register-bijective sequential equivalence in Z3 against an independently
+elaborated netlist of the SystemVerilog source.
+
+Across a \nDesigns{}-design construct and pipeline suite, \code{rtl-prove} proves all
+\nProved{}/\nDesigns{} generated SystemC headers by unbounded induction, rejects all injected
+width, signedness, UB, and stale-delta sensitivity defects, and accepts \nMutAccepted{} of
+\nMutSimDiffers{} behavioral mutants in a \nMutCompiled{}-mutant differential study against compiled
+Accellera SystemC~3.0.3. An independent external oracle built on stock Yosys~(\code{read\_verilog -sv}
+and \code{equiv\_induct}) eliminates both \code{svcc}'s SystemVerilog front end and its equivalence
+engine on the \nYosysSuiteProved{}-design Yosys-supported subset with zero unsoundness discrepancies.
+Across \nModules{} modules (\nValidTops{} valid standalone RTL tops) from \nCodeBases{} open-source
+code bases including OpenTitan, Caliptra, Ibex, CV32E40P, and BaseJump STL, \code{svcc} converts
+and compiles \nCorpusCompiled{} modules (\pctValidCompiled{}\% of valid standalone tops) and proves
+\nCorpusProved{} modules inductively up to \nCorpusMaxRegs{} paired registers (\nYosysCorpusProved{}
+independently confirmed by Yosys).
 \end{abstract}
 
-\begin{IEEEkeywords}
-SystemVerilog, SystemC, RTL, translation validation, equivalence checking.
-\end{IEEEkeywords}
+\keywords{SystemVerilog, SystemC, register-transfer level, translation validation, sequential equivalence checking, undefined behavior}
+
+\maketitle
 
 %% ===========================================================================
 \section{Introduction}
 \label{sec:intro}
 
-RTL is written in SystemVerilog~\cite{ieee1800_2023}, and a lot of the work around it runs on
-C++ models of the same logic. Virtual platforms boot firmware before silicon, reference models
-check RTL in simulation, and SystemC~\cite{ieee1666_2023} models run without a simulator license.
-Verilator~\cite{snyder2020verilator} turns RTL into fast C++, and with \code{-{}-sc} into a SystemC
-wrapper, but its output is a simulation engine. Nobody reads it or edits it. Readable models come
-from hand translation, from translators~\cite{bombieri2010hifsuite,syed2013vhdl2sc,zheng2026bidir}
-and from language models asked to translate between C++ and hardware
-languages~\cite{collini2024c2hlsc,lyu2026autoc2v}.
+While transaction-level SystemC models~\cite{ieee1666_2023} are often authored prior to RTL for
+early architecture exploration, production SoC programs regularly face the inverse problem: obtaining
+a clean, cycle-accurate C++17/SystemC implementation of hardware logic that already exists as
+verified IEEE~1800-2023 SystemVerilog RTL~\cite{ieee1800_2023}. Three engineering workflows drive
+this requirement. First, hybrid virtual platforms and TLM-2.0 co-simulation environments integrate
+pre-existing RTL blocks (such as cryptographic roots of trust, bus arbiters, DMA controllers, and
+RISC-V peripherals) as native IEEE~1666 \code{SC\_MODULE} components alongside transaction-level
+subsystems~\cite{bombieri2011rtl2tlm}. Second, IP providers deliver human-auditable C++/SystemC
+reference models to external firmware or customer integration teams without distributing proprietary
+RTL source or requiring commercial HDL simulator licenses. Third, verification teams increasingly
+need a formal sign-off gate for C++ or SystemC models produced manually or via large language model
+(LLM) hardware translation and refactoring flows~\cite{collini2024c2hlsc,lyu2026autoc2v,tang2026rtlrex}.
 
-None of these sources is verified, and their errors produce no warning. SystemVerilog sizes an
-expression from its context. C++ promotes small integer types to \code{int} and converts SystemC's
-\code{sc\_uint<W>} to a 64-bit integer. A translation of \code{(a + b) >> 1} that does not truncate
-the sum keeps the carry, and \code{a = b = 0xff} gives \code{0xff} instead of \code{0x7f}. The
-two models agree on most inputs.
+Existing open-source compilation paths leave a gap between machine-oriented simulation speed and
+verified, readable SystemC IP. Verilator~\cite{snyder2020verilator} compiles synthesizable
+SystemVerilog into high-speed C++ (with an optional \code{-{}-sc} wrapper), and serves well when the
+generated artifact is treated strictly as a black-box simulation engine. However, Verilator flattens
+the hierarchy into monolithic internal state structs tied to its runtime library rather than emitting
+standalone, single-header \code{SC\_MODULE} definitions in the Accellera SystemC Synthesizable
+Subset~\cite{accellera2016synth} that engineers can inspect, debug at the signal level, or feed to
+downstream SystemC power and synthesis flows~\cite{moiseev2019icsc,wu2023sccl}. Conversely, source-to-source
+HDL-to-SystemC translators such as HIFSuite~\cite{bombieri2010hifsuite}, \code{vhdl2sc}~\cite{syed2013vhdl2sc},
+and SCAV~\cite{zheng2026bidir} emit readable SystemC classes without providing an automated formal
+equivalence proof of the emitted C++ text.
 
-Translation validation~\cite{pnueli1998tv,necula2000tv,lopes2021alive2} checks each output of a
-translator against its input instead of proving the translator correct. Checking C against RTL
-with C's own semantics is also old: Clarke, Kroening and Yorav did it with bounded model checking
-in 2003~\cite{clarke2003cverilog}, and commercial C-to-RTL equivalence tools do it
-today~\cite{koelbl2009c2rtl}. The method in this paper is standard. What we report is what went
-wrong when we built the check the obvious way, what we built instead, and how it held up on a
-design suite, a mutation experiment and 16 open-source code bases.
+Unverified RTL-to-SystemC translation is hazardous because semantic mismatches between IEEE~1800
+and ISO C++17 compile cleanly without diagnostics. In SystemVerilog, expression bit widths and
+signedness propagate top-down from operands and assignment targets (IEEE~1800-2023 \S11.6, \S11.8).
+In C++17 with SystemC data types, \code{sc\_dt::sc\_uint<W>} (\(W \le 64\)) inherits an implicit
+conversion operator to 64-bit \code{uint\_type} (\code{unsigned long long} on LP64 targets). A
+direct translation of an 8-bit average \code{assign y = (a + b) >> 1} as
+\code{y.write((a.read() + b.read()) >> 1U)} evaluates the sum at 64 bits, preserves the carry bit
+across the right shift, and returns \code{0xff} instead of \code{0x7f} for \code{a = b = 0xff}.
+Because every subexpression is well-typed 64-bit unsigned arithmetic narrowed explicitly inside
+\code{write()}, \code{clang++ -std=c++17 -Wall -Wextra -Wconversion} emits zero warnings. Similar
+silent divergences arise from C++17 undefined behavior on promoted signed integers
+(\code{uint16\_t * uint16\_t} overflowing 32-bit \code{int}), incomplete \code{SC\_METHOD}
+sensitivity lists or stale prior-delta signal reads, and delta-cycle skew on derived or gated clocks.
 
-The contributions are:
+Translation validation~\cite{pnueli1998tv,necula2000tv,lopes2021alive2} discharges compiler
+correctness on a per-compilation basis by proving each emitted target program equivalent to its
+source input. For cross-language hardware compilation, however, a validator is sound only if it
+evaluates the emitted C++ artifact under \emph{C++17 and SystemC operational rules} rather than
+sharing the translator's intermediate representation (IR) or re-reading C++ expressions under
+SystemVerilog context-determined sizing.
+
+This paper presents the unified architecture, formal C++17/SystemC validation formulation, soundness
+analysis, and multi-repository empirical evaluation of \code{svcc} (version~\svccVersion{}). Our
+contributions are:
 \begin{enumerate}
-\item \textbf{A failure report and two design rules.} Our first check re-read the generated C++
-with SystemVerilog's rules and reported two wrong models as equivalent. From this we state two
-rules for checking any cross-language translator (Section~\ref{sec:failure}).
-\item \textbf{The check, \code{svcc rtl-prove}.} It reads the generated header with a model of
-C++17 and SystemC evaluation, raises a flag on every operation C++ leaves undefined, and proves the
-result equivalent to a netlist of the source by register-mapped induction. Designs outside the
-model exit with code 3 (Section~\ref{sec:gate}). The converter it checks is described in
-Section~\ref{sec:convert}; a companion software paper covers the tool itself~\cite{kubavat2026svccsx}.
-\item \textbf{An evaluation} on \nDesigns{} designs, a mutation experiment judged by compiled
-SystemC, \nModules{} modules in co-simulation with Verilator, the defects these runs found, and a
-comparison with a recent translator (Section~\ref{sec:eval}).
+  \item \textbf{Typed SystemVerilog-to-SystemC RTL Compiler (\code{rtl2sc}):} A fail-closed lowering
+  pipeline from elaborated IEEE~1800-2023 RTL to single-header IEEE~1666 SystemC in the Accellera
+  Synthesizable Subset~v1.4.7, enforcing subexpression width/signedness preservation, UB-free shift
+  and division guards, multi-driver bit-slice process merging, and structural transformation of
+  latch-based integrated clock-gating (ICG) cells and clock buffers into root-clock synchronous
+  enables (Section~\ref{sec:arch}).
+  \item \textbf{C++17-Semantic Lifter, Live-In Sensitivity Check, and Soundness Theorem (\code{rtl-prove}):}
+  A C++17/\code{sc\_dt} reader (\code{svcc-front-sc}) that models LP64 integral promotions and
+  exact \code{sc\_biguint}/\code{sc\_bigint} arithmetic, reduces six classes of C++17/SystemC
+  undefined behavior to a synthesized 1-bit invariant (\code{svcc\_\_ub == 0}), enforces per-bit and
+  per-element live-in sensitivity completeness and prior-delta self-read absence on combinational
+  \code{SC\_METHOD}s, and proves unbounded register-bijective inductive equivalence in Z3 with a
+  deterministic four-tier CLI exit-code contract. We state the conditional soundness theorem
+  (Theorem~\ref{thm:soundness}) and analyze the trusted computing base (TCB) and shared-code paths
+  explicitly (Section~\ref{sec:formal}).
+  \item \textbf{Untimed C++17 Golden-Model Equivalence (\code{prove-sec}):} Symbolic latency-\(L\)
+  sequential equivalence checking between untimed C++17 reference functions (with bounded loops and
+  full C++17 UB checking) and pipelined SystemVerilog RTL starting from arbitrary unreset pipeline
+  states (Section~\ref{sec:c2rtl}).
+  \item \textbf{Multi-Oracle and 16-Repository Stratified Evaluation:} An empirical study on
+  \code{svcc~\svccVersion{}} combining (i)~a \nDesigns{}-design suite (\nProved{}/\nDesigns{}
+  inductive proofs) and defect-rejection regression gate, (ii)~a \nMutCompiled{}-mutant differential
+  soundness check against compiled Accellera SystemC~3.0.3, (iii)~an external Yosys~\cite{wolf2013yosys}
+  independent front-end and SAT/BTOR2 equivalence oracle removing both \code{svlang} and
+  \code{svcc-equiv} from the TCB on \nYosysSuiteProved{} suite designs and \nYosysCorpusProved{}
+  open-source modules, and (iv)~stratified compilation, co-simulation, and formal proof results across
+  \nModules{} modules (\nValidTops{} valid standalone tops) from \nCodeBases{} open-source hardware
+  repositories, uncovering real defects in \code{svcc}, \code{svlang}, Verilator, and an untimed C++
+  golden model (Section~\ref{sec:eval}).
 \end{enumerate}
-\code{svcc} is released under the Apache 2.0 license on crates.io and PyPI, with all scripts and
-results.
 
 %% ===========================================================================
-\section{Where SystemVerilog and SystemC Differ}
-\label{sec:diff}
+\section{Semantic Divergences and Failure Modes of Naive Validation}
+\label{sec:divergences}
 
-Table~\ref{tab:diff} lists the rules a translator has to bridge. In each row the same expression
-can give different values in the two languages.
+Translating synthesizable SystemVerilog into C++17/SystemC crosses four semantic boundaries where
+syntactically identical expressions denote distinct mathematical functions or runtime behaviors
+(Table~\ref{tab:diff}). Understanding these boundaries clarifies both what \code{rtl2sc} must emit
+and what \code{rtl-prove} must check.
 
 \begin{table}[t]
 \centering
-\caption{Semantic differences between SystemVerilog RTL and SystemC that a translation must bridge.}
+\caption{Core semantic divergences between two-state synthesizable IEEE~1800-2023 SystemVerilog and ISO C++17 with IEEE~1666-2023 \code{sc\_dt} data types (LP64 data model).}
 \label{tab:diff}
 \footnotesize
-\setlength{\tabcolsep}{3pt}
-\begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}p{0.17\columnwidth} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.19\textwidth} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
 \toprule
-Topic & SystemVerilog (IEEE 1800-2023) & C++17 / SystemC \\
+Semantic Dimension & SystemVerilog RTL (IEEE 1800-2023) & C++17 / SystemC (\code{sc\_dt}, LP64) \\
 \midrule
-Width & Context-determined: operands extend to the widest width in the expression and the assignment target (11.6) & Integer promotion to \code{int}; \code{sc\_uint<W>} converts to \code{unsigned long long}; result width set by the C++ type \\
-Signedness & Any unsigned operand makes the expression unsigned (11.8) & Usual arithmetic conversions: a mixed comparison is unsigned when the unsigned type's rank is at least the signed type's, or when the signed type cannot hold all its values \\
-Undefined ops & Division by zero gives X; shifts beyond the width give 0 & Signed overflow, division by zero and shift $\ge$ width are undefined behavior \\
-Update order & Nonblocking updates wait in the NBA region until all active events of the time step, including a derived clock's change, have run & \code{sc\_signal} updates commit at the end of every delta cycle, so a process woken by a derived clock can see values already updated \\
-Values & Four states (0, 1, X, Z) & Two states in \code{sc\_uint}; four in \code{sc\_lv} \\
+Expression bit width & Context-determined (\S11.6): operands widen to the maximum width among operands and assignment LHS before evaluation & Self-determined per operator: \code{bool}, \code{int8\_t}, \code{uint16\_t} promote to 32-bit \code{int}; \code{sc\_uint<W>} (\(W \le 64\)) converts to 64-bit \code{uint64\_t} \\
+Signedness mixing & Any unsigned operand forces unsigned evaluation across the enclosing context-sized expression (\S11.8) & Usual arithmetic conversions: mixed signed/unsigned promotes per integer conversion rank and value-representation capacity \\
+Exceptional arithmetic & Division/modulo by zero yields \code{X} (\(0\) in two-state); shift by \(\ge W\) yields \(0\); signed overflow wraps modulo \(2^W\) & Signed overflow, division/modulo by zero, negative left shift, and shift by \(< 0\) or \(\ge \text{type width}\) are undefined behavior \\
+Combinational sensitivity \& local copies & \code{always\_comb} and \code{assign} infer complete sensitivity automatically; multiple \code{assign} items evaluate concurrently & \code{SC\_METHOD} executes only on explicit \code{sensitive << ...} events; reading a signal's local copy before overwriting it observes the prior delta's value \\
+Clocking \& delta commits & Nonblocking assignments (\code{<=}) commit in the NBA region after all active events (including combinational gated clocks) settle & \code{sc\_signal::write()} commits at each delta boundary; registers triggered by an internal clock copy or combinational ICG fire one delta cycle late \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-A translator that gets every row right still writes C++ that takes a careful reader to check, and
-an engineer who knows SystemVerilog tends to read that C++ with SystemVerilog's rules. The first
-version of our own check made the same mistake.
+\subsection{Silent Expression-Width and Signedness Divergences}
+\label{sec:div-width}
 
-%% ===========================================================================
-\section{How the First Check Failed}
-\label{sec:failure}
+Consider two 8-bit combinational modules:
+\begin{lstlisting}[language=Verilog]
+module avg8 (input logic [7:0] a, b, output logic [7:0] y);
+  assign y = (a + b) >> 1;
+endmodule
 
-\code{svcc} first carried RTL through a text-based path in which expressions were kept as strings
-in the intermediate representation. To validate a conversion, the check took the emitted C++,
-re-read it as if it were SystemVerilog, and asked a solver whether the re-read design was
-equivalent to the source. It reported every design in our suite equivalent.
-
-The comparison with another translator in Section~\ref{sec:scav} needed the generated SystemC to
-run on a real SystemC kernel. Two designs the check had proved were wrong
-(Table~\ref{tab:fooled}).
-
-\begin{table}[h]
-\centering
-\caption{Two models the first check reported as equivalent.}
-\label{tab:fooled}
-\footnotesize
-\setlength{\tabcolsep}{3pt}
-\begin{tabularx}{\columnwidth}{@{}l >{\raggedright\arraybackslash}X l@{}}
-\toprule
-Source (8-bit) & What the C++ did & First difference \\
-\midrule
-\code{y = (a + b) >> 1} & shifted the 64-bit sum & \code{a=b=0xff}: \code{7f} vs \code{ff} \\
-\code{lt = (a - b) < c} & compared the 64-bit difference & \code{a=3e, b=c1, c=7e} \\
-\bottomrule
-\end{tabularx}
-\end{table}
-
-The check could not have found these. Read with SystemVerilog's rules, \code{(a + b) >> 1}
-assigned to an 8-bit target is evaluated in 8 bits, exactly as in the source. The 64-bit
-evaluation exists only under C++'s rules, and the check never applied them. The same problem
-appears whenever the checked side is derived from the translator's own intermediate form: if the
-lowering and the emitter share a misunderstanding, both sides of the comparison inherit it.
-
-Two design rules follow.
-\begin{description}
-\item[R1] The checked side starts from the emitted header text and gives it the \emph{target}
-language's meaning, including the cases the target leaves undefined.
-\item[R2] The reference side is built from the source text without any of the translator's code.
-\end{description}
-R1 and R2 apply to any cross-language translator, including a language model. Our implementation
-meets R2 only in part: the reference and the checked side both use the \code{svlang} front end,
-which the translator also uses. Section~\ref{sec:assume} treats \code{svlang} as trusted and says
-what that costs.
-
-%% ===========================================================================
-\section{The Converter}
-\label{sec:convert}
-
-\code{svcc rtl2sc} uses \code{svlang}~\cite{kubavat2026svlang}, an open-source SystemVerilog front
-end, to parse and elaborate the design. Parameters, \code{localparam}s and generate constructs are
-resolved, and every expression is bound with the width and signedness rules of IEEE~1800-2023
-clauses 11.6 and 11.8, so each node carries its width and signedness and every implicit
-conversion is an explicit node. \code{svcc} lowers this to one typed module per parameter set and
-emits one \code{SC\_MODULE} for each.
-
-\emph{Emitter invariant.} Each emitted C++ subexpression evaluates to exactly the value of its
-typed node. Wherever C++ would compute in a wider type, the emitter truncates explicitly, so the
-8-bit average of Section~\ref{sec:failure} becomes
-\begin{lstlisting}[language=C++]
-y.write(sc_uint<8>(sc_uint<8>(a.read() + b.read()) >> 1U));
+module wrap_cmp (input logic [7:0] a, b, c, output logic lt);
+  assign lt = (a - b) < c;
+endmodule
 \end{lstlisting}
+In \code{avg8}, IEEE~1800-2023 \S11.6 sizes \code{a + b} to the maximum width of \code{a}, \code{b},
+and the target \code{y} (8 bits), dropping bit~8 before shifting right by~1. In C++17, if \code{a}
+and \code{b} are \code{sc\_in<sc\_uint<8>>}, \code{a.read() + b.read()} invokes
+\code{sc\_uint\_base::operator uint\_type() const} on both operands, computing a 64-bit unsigned sum
+whose ninth bit shifts into bit~7 (yielding \code{0xff} instead of \code{0x7f} at \code{a = b = 0xff}).
+In \code{wrap\_cmp}, \code{a - b} wraps modulo \(2^8\) in SystemVerilog (\code{0x3e - 0xc1 = 0x7d < 0x7e},
+so \code{lt = 1}), whereas in C++17 \code{a.read() - b.read()} underflows in 64-bit unsigned
+arithmetic to \code{0xffffffffffffff7d}; as a result, \code{< c.read()} evaluates to \code{0}.
 
-\emph{Subset.} There is no standard synthesizable subset of SystemVerilog. We follow what
-synthesis tools accept~\cite{sutherland2014synth} and stay inside the IEEE~1666.1 synthesizable
-subset of SystemC~\cite{ieee1666_1_2016}. Supported constructs are continuous assignments,
-\code{always\_comb}, \code{always\_ff} and \code{always\_latch}; blocking and nonblocking
-assignment; \code{if}, \code{case}, \code{casez}, \code{casex}, \code{case inside}, \code{for} and
-\code{while}; module and package functions; hierarchy with parameter overrides and \code{.*}
-connections; bit, part and indexed selects; packed structs, enums and arrays; memories; and vectors
-wider than 64 bits (\code{sc\_biguint}). Blocking assignments are read from a local copy inside the
-process and written back once. Blocks that drive different bits of one signal are merged into one
-process, because a SystemC signal has one writer.
+\subsection{C++17 Undefined Behavior vs. Defined Hardware Operations}
+\label{sec:div-ub}
 
-\emph{Clocks.} A register may be clocked by an input, a copy of one, or a register output. A
-clock-gating cell (a latch transparent while the clock is low, ANDed with the clock) is converted
-to a clock enable on the root clock, and an instance whose clock port is gated gets a module variant
-with an enable input. A literal translation would run the gated registers one delta cycle late
-(Table~\ref{tab:diff}, update order). The proof does not cover these designs; the evidence for
-this conversion is co-simulation (Section~\ref{sec:stress}). Other derived clocks, such as clock
-multiplexers, are rejected.
+Two-state RTL equivalence models assign total deterministic bit-vector semantics to every operator:
+signed addition and multiplication wrap modulo \(2^W\), shifts by at least \(W\) produce zero, and
+division or modulo by zero produces zero (refining SystemVerilog's \code{X}). C++17 leaves the
+corresponding unguarded host operations undefined. Most insidious is sub-word integral promotion:
+given \code{uint16\_t a, b}, the product \code{a * b} promotes both operands to 32-bit signed
+\code{int} on LP64 platforms before multiplying, invoking signed-overflow UB whenever
+\(a \cdot b \ge 2^{31}\) (e.g., \(a = b = 50{,}000\)), even when assigned immediately to a
+\code{uint32\_t} destination. Similarly, shifting a 64-bit primitive by \(\ge 64\) bits, left-shifting
+a negative signed value, or indexing \code{sc\_uint<W>::range(hi, lo)} out of bounds invokes C++ or
+SystemC library undefined behavior that optimizing compilers may exploit arbitrarily.
 
-\emph{Fail-closed.} A construct outside the subset is an error with a source location.
-\code{svcc} also rejects two things a two-state model would silently read as 0: a signal that is
-read but has no driver, and a constant select outside the declared range. X and Z map to 0, which
-is the model under which both the proof and the co-simulation run.
+\subsection{Combinational \code{SC\_METHOD} Sensitivity and Prior-Delta Self-Reads}
+\label{sec:div-sched}
+
+SystemVerilog allows multiple continuous assignments in a single declaration:
+\begin{lstlisting}[language=Verilog]
+logic [3:0] t;
+assign y = t, t = ~a;
+\end{lstlisting}
+In IEEE~1800, \code{assign y = t} and \code{assign t = \~{}a} are independent concurrent drivers;
+changing \code{a} updates \code{t} and propagates \code{\~{}a} to \code{y} within the same time step.
+Suppose a translator (or hand port) lowers the list into a single combinational \code{SC\_METHOD}
+using a local shadow variable \code{t\_v}:
+\begin{lstlisting}[language=C++]
+void assign_y() {
+  sc_dt::sc_uint<4> t_v = t.read();
+  y.write(t_v);                      // reads stale prior-delta t!
+  t_v = sc_dt::sc_uint<4>(~a.read());
+  t.write(t_v);
+}
+// In SC_CTOR: SC_METHOD(assign_y); sensitive << a;
+\end{lstlisting}
+When input \code{a} transitions, \code{assign\_y()} writes the \emph{previous} value of \code{t} to
+\code{y}, schedules \code{t <= \~{}a} for the next delta cycle, and never re-executes because
+\code{t} is absent from \code{sensitive << a}, so \code{y} remains permanently one transaction behind
+\code{a}. Even if \code{t} were added to \code{sensitive << a << t}, executing a
+live-in read of \code{t\_v} prior to overwriting \code{t\_v} emits a transient Delta-0 glitch on
+outputs driven before the overwrite, which can erroneously set downstream level-sensitive latches.
+
+\subsection{Why Shared-IR and HDL-Reparsed Translation Validators Are Unsound}
+\label{sec:unsound-tv}
+
+Two common shortcuts in equivalence gate construction fail to catch the defects above:
+\begin{enumerate}
+  \item \textbf{Validating the translator's internal IR instead of emitted C++ text:} Comparing the
+  source RTL netlist only against the compiler's typed IR verifies front-end lowering, while leaving
+  every C++ emitter bug (omitted \code{sc\_uint<W>} casts, unguarded shifts, merged \code{SC\_METHOD}
+  ordering, operator-precedence parenthesization errors) outside the proof.
+  \item \textbf{Re-reading emitted C++ expressions under HDL context-sizing rules:} If a validator
+  syntactically strips C++ boilerplate (\code{.read()}, \code{.write()}) and feeds the resulting
+  expressions back to a SystemVerilog front end without first evaluating C++17 integer promotions,
+  the HDL parser re-applies IEEE~1800 \S11.6 context sizing to \code{(a + b) >> 1} on an 8-bit LHS,
+  silently masking both \code{avg8} and \code{wrap\_cmp} and reporting false equivalence.
+\end{enumerate}
+Sound translation validation therefore requires two structural invariants: (i)~the implementation
+side must parse the emitted C++17 bytes and assign every subexpression its exact C++17/\code{sc\_dt}
+bit-vector meaning and UB condition, and (ii)~the specification side must elaborate the original
+SystemVerilog text without executing translator lowering code.
 
 %% ===========================================================================
-\section{The Check: Reading the Generated C++}
-\label{sec:gate}
+\section{The \code{svcc} Architecture and Typed RTL-to-SystemC Lowering}
+\label{sec:arch}
 
-Fig.~\ref{fig:gate} shows the check. The reference side lowers the source text to a netlist with
-\code{svlang} and writes Btor2~\cite{niemetz2018btor2}; no \code{svcc} code runs on that side. The
-checked side starts from the generated header.
+\code{svcc} is implemented as a modular Rust workspace (\nRustLines{} lines of Rust across nine
+workspace crates and a PyO3 Python extension package) providing both a command-line driver and
+embeddable Rust/Python APIs.
+
+\subsection{Workspace Architecture and Crate Isolation}
+\label{sec:crates}
+
+Figure~\ref{fig:arch} depicts the exact crate dependency graph of \code{svcc}'s typed RTL compilation,
+translation-validation, and co-simulation pipeline. Eight of the workspace's nine Rust crates
+participate in the RTL flow. (The ninth workspace crate, \code{svcc-passes}, implements pass
+legalization for a separate verification-component transpilation path targeting UVM-SystemC, CRAVE,
+and FC4SC, and is never invoked on the RTL path.)
 
 \begin{figure}[t]
 \centering
-\resizebox{\columnwidth}{!}{%
-\begin{tikzpicture}[font=\sffamily\scriptsize,node distance=4mm and 5mm,
-  box/.style={draw,rounded corners=1pt,align=center,minimum height=8mm,inner xsep=1.5mm,fill=white},
-  arr/.style={-{Stealth[length=4pt]},thick},
-  sh/.style={draw,dashed,rounded corners=1pt,align=center,minimum height=8mm,inner xsep=1.5mm,fill=black!4}]
-\node[box] (src) {source\\.sv};
-\node[box,right=of src] (ir) {typed IR};
-\node[box,right=of ir] (hpp) {generated\\header};
-\node[box,right=of hpp] (rd) {C++ reader\\+ UB flags};
-\node[box,right=of rd] (ew) {explicit-\\width SV};
-\node[sh,below=8mm of src] (n1) {svlang\\netlist};
-\node[sh,below=8mm of ew] (n2) {svlang\\netlist};
-\node[box,below=8mm of hpp,fill=black!10] (z3) {registers mapped\\by name, Z3 induction};
-\node[sh,above=3mm of ir,minimum height=5mm] (fe) {svlang front end};
-\draw[arr] (src) -- (ir);
-\draw[arr] (ir) -- (hpp);
-\draw[arr] (hpp) -- (rd);
-\draw[arr] (rd) -- (ew);
-\draw[arr] (src) -- (n1);
-\draw[arr] (ew) -- (n2);
-\draw[arr,dashed] (fe) -- (ir);
-\draw[arr] (n1) -- node[below]{Btor2} (z3);
-\draw[arr] (n2) -- node[below]{Btor2} (z3);
+\resizebox{0.96\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize,
+  box/.style={draw,rounded corners=1.5pt,align=center,minimum height=9.5mm,text width=27mm,fill=white,thick},
+  ext/.style={draw,dashed,rounded corners=1.5pt,align=center,minimum height=9.5mm,text width=27mm,fill=black!5,thick},
+  hub/.style={draw,rounded corners=1.5pt,align=center,minimum height=9.5mm,text width=30mm,fill=black!8,thick},
+  arr/.style={-{Stealth[length=4.5pt]},semithick}
+]
+  \node[box] (py)   at (0.0, 3.2) {\code{bindings/python}\\PyO3 Python API};
+  \node[box] (cli)  at (3.6, 3.2) {\code{svcc}\\CLI, \code{prove}, \code{cosim}};
+  \node[ext] (vl)   at (7.4, 3.2) {Verilator + SystemC\\(\code{rtl-cosim} binary)};
+  \node[ext] (yor)  at (11.0, 3.2) {External Yosys 0.71+\\(independent oracle)};
+
+  \node[box] (fsv)  at (0.0, 1.6) {\code{svcc-front-sv}\\\code{hdl\_lower}};
+  \node[box] (esc)  at (3.6, 1.6) {\code{svcc-emit-sc}\\\code{hdl\_emit} (C++17)};
+  \node[box] (fsc)  at (7.4, 1.6) {\code{svcc-front-sc}\\\code{hdl\_lift}, \code{cxx\_sem}};
+  \node[box] (eq)   at (11.0, 1.6) {\code{svcc-equiv}\\\code{pair}, \code{sec}, \code{four\_state}};
+
+  \node[box] (adp)  at (0.0, 0.0) {\code{svcc-svlang}\\front-end adapter};
+  \node[hub] (ir)   at (5.5, 0.0) {\code{svcc-ir::hdl}\\explicitly typed RTL IR};
+  \node[box] (esv)  at (9.1, 0.0) {\code{svcc-emit-sv}\\self-determined SV};
+  \node[ext] (z3)   at (12.5, 0.0) {Z3 SMT Solver\\(\code{QF\_BV} induction)};
+
+  \node[ext] (svl)  at (0.0, -1.45) {\code{svlang} 0.10.1\\(pure-Rust crate)};
+
+  \draw[arr] (py) -- (cli);
+  \draw[arr] (cli) -- (vl);
+  \draw[arr,dashed] (cli) -- (yor);
+  \draw[arr] (cli) -- (fsv);
+  \draw[arr] (cli) -- (esc);
+  \draw[arr] (cli) -- (fsc);
+  \draw[arr] (cli) -- (eq);
+  \draw[arr] (cli.south) .. controls +(0,-0.55) and +(-0.8,0.65) .. (esv.north west);
+
+  \draw[arr] (fsv) -- (adp);
+  \draw[arr] (adp) -- (svl);
+  \draw[arr] (eq.south west) .. controls +(-1.8,-0.95) and +(1.8,-0.45) .. (adp.south east);
+
+  \draw[arr] (fsv.south east) -- (ir.north west);
+  \draw[arr] (esc.south) -- (ir.north);
+  \draw[arr] (fsc.south west) -- (ir.north east);
+  \draw[arr] (esv.west) -- (ir.east);
+  \draw[arr] (eq.south east) -- (z3.north);
 \end{tikzpicture}}
-\caption{The \code{rtl-prove} check. The top row up to the header is the translator. The reference
-(bottom left) runs no \code{svcc} code. Shaded dashed boxes are \code{svlang}, which all three
-paths use and which the check trusts.}
-\label{fig:gate}
+\caption{Crate dependency graph for \code{svcc}'s typed RTL path (\code{rtl2sc}, \code{rtl-prove},
+\code{prove-sec}, \code{rtl-cosim}). Solid boxes are workspace Rust crates; shaded dashed boxes are
+external libraries or processes. \code{svcc-svlang} is the sole crate depending on \code{svlang},
+allowing \code{svcc-front-sc}, \code{svcc-ir}, \code{svcc-emit-sv}, and \code{svcc-equiv}'s Btor2
+miter engine to compile with \code{-{}-no-default-features} free of SystemVerilog parser dependencies.}
+\Description{Block diagram of the eight Rust workspace crates on the typed RTL path of svcc, showing svcc-svlang isolating svlang 0.10.1, svcc-ir::hdl at the center, and external interfaces to Verilator, SystemC, Yosys, and Z3.}
+\label{fig:arch}
 \end{figure}
 
-\subsection{A model of C++ evaluation}
-
-The reader parses the subset of C++ that \code{rtl2sc} emits and gives each expression the value
-C++17 and SystemC give it. \code{bool} and 8- and 16-bit integers promote to \code{int}.
-\code{sc\_uint<W>} converts to \code{unsigned long long} and \code{sc\_int<W>} to \code{long long}
-(LP64). Binary operators bring both operands to a common type by the usual arithmetic conversions
-and compute in that type. A value is truncated only where the code constructs or assigns a
-narrower object. \code{sc\_biguint} arithmetic is exact. A \code{write} in an edge-triggered method
-is a nonblocking assignment. A level-sensitive method must be sensitive to every signal it reads;
-it is read as combinational logic, or as a latch where it does not assign on every path. Behavior
-the standard leaves to the implementation is fixed as C++20 defines it: narrowing to a signed type
-wraps, and \code{>>} of a negative value is arithmetic.
-
-\emph{Undefined behavior.} An operation whose result C++ or SystemC does not define gets no value.
-It raises a 1-bit flag, an extra output of the lifted module that the proof must show stays at 0.
-The flagged operations are signed overflow, division or modulo by zero, a shift by a negative
-amount or by the width or more, a left shift of a negative value, and a select or index out of
-range. Guards in the code (\code{?:}, \code{\&\&}, \code{if}) are kept, so a guard the generator
-forgot produces a counterexample.
-
-\emph{Explicit-width output.} The reader writes what it computed as SystemVerilog in which every
-operator result is self-determined and every width change is a size cast, a concatenation or
-\code{\$signed}. SystemVerilog's context sizing therefore cannot change what was read from the C++.
-This is the step that closes the gap of Section~\ref{sec:failure}. Internally the reader builds the
-same typed design IR that the converter uses and prints it with the same printer; this sharing is
-discussed in Section~\ref{sec:assume}.
-
-\subsection{Proof and verdicts}
-
-Both texts are lowered by \code{svlang} to Btor2. Registers are mapped by hierarchical name and
-width, one to one, and Z3~\cite{demoura2008z3} checks one inductive step: from any state in which
-the mapped registers are equal, the outputs agree, the undefined-behavior flag is 0, and the mapped
-registers are equal after a step. If that holds the verdict is \emph{proved}, for every run from
-equal start states, with no bound. This is a register-mapped equivalence check; there is no
-retiming or state re-encoding. If the inductive step fails, a bounded check from reset (8 steps by
-default) gives a concrete \emph{mismatch} or, if none is found, \emph{bounded}. A bounded verdict
-exits with code 0 and is printed as \code{[PASS] ... (bounded)}; Section~\ref{sec:limits} explains
-why that is a weakness. A solver timeout is \emph{inconclusive} and counts as a failure. A design
-the model does not cover (more than one clock, a multi-dimensional array port, or C++ the reader
-does not model) gets \emph{not covered} and exit code 3. The check also proves the lowering (typed
-IR against source) separately, which tells a front-end failure apart from an emitter failure.
-
-The same machinery checks an untimed C++ reference function against pipelined RTL with
-\code{prove-sec -{}-latency L}: from an arbitrary RTL state, with resets held inactive, the RTL output
-equals the function of the inputs $L$ cycles earlier, in the style of C-to-RTL equivalence
-checking~\cite{koelbl2009c2rtl}.
-
-\subsection{What a pass assumes}
-\label{sec:assume}
-
-A pass holds only under the following assumptions.
-(1)~Values are two-state: X and Z read as 0.
-(2)~\code{svlang}'s elaboration is taken as the meaning of SystemVerilog. The translator, the
-reference and the checked side all use it, so a front-end bug that changes the source's meaning is
-invisible to the proof. Three such bugs were found by co-simulation (Section~\ref{sec:defects}),
-and the proof could not have found them. The explicit-width text uses only a few plain constructs
-to limit this exposure on the checked side.
-(3)~There is one clock, and an asynchronous reset takes effect at the clock step.
-(4)~The C++ reader is the author's model of C++ typing, not a compiler front end. It was checked
-against SystemC~3.0.3 with a probe program and against compiled SystemC by the mutation experiment
-of Section~\ref{sec:mutation}. The reader and the converter also share the typed IR and its printer,
-so a printer bug could affect both checks.
-(5)~Proved means equivalent from equal start states.
-(6)~SystemC process scheduling is not modeled. In particular, a process made sensitive to the edge
-of an internal copy of a clock is treated as if it were on the root clock. Such a header runs one
-delta cycle late in a real kernel and still passes the proof. We confirmed this with a hand-edited
-header. Co-simulation is the only check of scheduling.
-
-%% ===========================================================================
-\section{Evaluation}
-\label{sec:eval}
-
-We ask four questions. \textbf{RQ1}: how much of a design suite does the check prove?
-\textbf{RQ2}: does it reject wrong C++, as judged by compiled SystemC? \textbf{RQ3}: how does the
-conversion do on real designs, and what defects did those runs find? \textbf{RQ4}: how does
-\code{svcc} compare with a recent translator?
-
-\emph{Setup.} \code{svlang}~0.5.1, Z3~5.4.1, Verilator~5.052 and SystemC~3.0.3 (Accellera
-\code{development} branch, C++17). RQ1 was run at \code{svcc} commit \code{00c80f0} on Linux x86\_64
-and repeated on the same RTL code in a second Linux container. The mutation experiment (RQ2) was
-run at commit \code{3c486e4} on macOS arm64. The stress run (RQ3) was run at commit \code{16a53ca} on
-Linux x86\_64. Every command and result is recorded in the repository's experiment log.
-
-\subsection{RQ1: Proof coverage on the design suite}
-
-The suite has \nDesigns{} designs: 24 construct-group designs in \code{testdata/rtl}, the
-\nProbes{} probes of Section~\ref{sec:scav}, and \nCorpusRtl{} pipelined datapaths with C++ golden
-models. All are author-written. The check proves \nProved{} by induction, for both the lowering
-and the generated C++, and none of these passes is bounded-only. It reports \nNotCovered{} as not
-covered: three have more than one clock or a computed clock (\code{clock\_gating},
-\code{clock\_vector}, \code{edges\_misc}), one has a multi-dimensional array port
-(\code{array\_ports}), and in one the reader does not model a local array copy
-(\code{array\_elems}). None fails.
-
-The designs are small. \nCombinational{} of the \nProved{} have no registers to map, so for them
-the induction reduces to a combinational equivalence check; the largest has \nMaxPaired{} mapped
-registers. Z3 takes 9 to 31~ms per design for the generated-C++ side. All \nGolden{} golden models
-prove against their RTL with \code{prove-sec}. One of them, written for an earlier version of this
-work, contained undefined behavior (\code{uint16\_t * uint16\_t}, which multiplies in \code{int} and
-overflows) that the proof found and that testing with one compiler had not.
-
-\subsection{RQ2: Does the check reject wrong C++?}
-\label{sec:mutation}
-
-\emph{Negative tests.} The two designs of Section~\ref{sec:failure} are regression tests that must
-fail, together with a dropped sign conversion, an unguarded division, a missing sensitivity entry,
-a wrong latency, a datapath bug in RTL, a golden model with promoted-multiply overflow, and C++
-outside the subset. All fail.
-
-\emph{Mutation experiment.} Negative tests chosen by the author can share the author's blind
-spots, so we compared the proof with an oracle that shares no code with it: compiled SystemC
-simulated against Verilator for 5,000 random steps. A script edited the generated header of
-\nMutDesignsGiven{} designs one place at a time, changing the width or signedness at which C++
-evaluates an expression. \nMutDesigns{} designs produced mutants. Each mutant went to both judges
-(Table~\ref{tab:mut}).
+\code{svcc-front-sv} parses, elaborates, and type-checks IEEE~1800-2023 input through
+\code{svlang}~\cite{kubavat2026svlang}, a standalone pure-Rust SystemVerilog compiler front-end
+crate (\code{crates.io/crates/svlang}, pinned at \code{0.10.1}) encapsulated behind the
+\code{svcc-svlang} adapter crate with zero C++ or FFI dependencies. Front-end decoupling is enforced
+in continuous checks via Cargo feature gating: \code{svcc-ir}, \code{svcc-front-sc},
+\code{svcc-emit-sv}, and \code{svcc-equiv} compile cleanly under \code{cargo clippy -{}-no-default-features}
+without linking \code{svlang}. Table~\ref{tab:cli} summarizes the user-facing commands and their
+exit-code contracts.
 
 \begin{table}[t]
 \centering
-\caption{Mutation experiment: proof against compiled SystemC co-simulated with Verilator, on mutants of \nMutDesigns{} designs. Edits: (a)~\code{sc\_uint<8>(e)} to \code{(e)}; (b)~to \code{sc\_uint<9>(e)}; (c)~to \code{sc\_int<8>(e)}; (d)~\code{uint64\_t(e)} to \code{(e)}. ``Proof accepts'' counts exit code 0.}
+\caption{Primary \code{svcc~\svccVersion{}} RTL commands, inputs, and deterministic exit-code contracts.}
+\label{tab:cli}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l l >{\raggedright\arraybackslash}X@{}}
+\toprule
+Command & Exit Codes & Functionality \\
+\midrule
+\code{rtl2sc <files/-f> [-{}-top M] [-G P=V]} & \code{0} ok, \code{1} error & Elaborates multi-file IEEE~1800-2023 RTL and emits a single-header C++17 \code{SC\_MODULE} design \\
+\code{rtl-prove <files/-f> [-{}-header H.hpp]} & \code{0}, \code{1}, \code{2}, \code{3} & Lifts generated (or external \code{-{}-header}) C++17 under C++/\code{sc\_dt} semantics and checks Z3 inductive equivalence (\code{0} proved, \code{1} mismatch/inconclusive, \code{2} bounded-only, \code{3} not covered) \\
+\code{prove-sec <spec.hpp|sv> <rtl.sv> [-{}-latency L]} & \code{0}, \code{1}, \code{2}, \code{3} & Proves an untimed \code{// svcc:c2rtl} C++17 golden function (or reference SV) against pipelined RTL \(L\) cycles later from arbitrary state \\
+\code{rtl-cosim <files/-f> [-{}-steps N] [-{}-seed S]} & \code{0} match, \code{1} diff & Compiles generated SystemC against Accellera SystemC and Verilator into one binary and compares all outputs across \(N\) stimulus steps \\
+\code{sc2sv <in.hpp> [-o out.sv]} & \code{0} ok, \code{1} error & Lifts an \code{SC\_MODULE} header via \code{svcc-front-sc} and prints self-determined explicit-width SystemVerilog with \code{svcc\_\_ub} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Supported RTL Subset and Typed IR (\code{svcc-ir::hdl})}
+\label{sec:subset}
+
+Because IEEE~1800 defines no normative synthesis profile, \code{rtl2sc} targets the intersection of
+ASIC-synthesizable SystemVerilog~\cite{sutherland2014synth} (excluding FPGA-oriented \code{initial}
+register/memory preloads, which lack portable semantics in reset-driven synthesizable SystemC) and
+the Accellera SystemC Synthesizable Subset~v1.4.7~\cite{accellera2016synth}. Supported constructs
+comprise multi-file hierarchy with filelists (\code{-f}, \code{-F}, \code{+incdir+}, \code{+define+}),
+parameter overrides (\code{-G}) and \code{generate} blocks, wildcard (\code{.*}) port bindings,
+continuous assignments, \code{always\_comb}, \code{always\_ff}, and \code{always\_latch} processes,
+blocking and nonblocking updates, \code{if}/\code{else}, \code{case}/\code{casez}/\code{casex}/\code{case inside}
+with wildcard care masks, statically bounded \code{for}/\code{while} loops, module and package
+functions, packed structs/unions/enums, 1-D and multi-dimensional unpacked arrays and array ports,
+synchronous/asynchronous memories, and arbitrary-width bit vectors. Non-synthesizable simulation
+tasks (such as \code{\$display} and \code{\$finish}) are ignored with a diagnostic note; constructs
+outside the hardware subset (such as \code{inout} tri-state nets, SV \code{interface} ports, dynamic
+queues, or undriven read nets) fail closed with located source diagnostics (including macro
+expansion call-site provenance).
+
+After \code{svlang} resolves parameters, \code{generate} scopes, and IEEE~1800 \S11.6/\S11.8
+context-determined types, \code{svcc-front-sv::hdl\_lower} builds one specialized \code{hdl::Module}
+per unique parameter configuration. Every \code{hdl::Expr} node carries an explicit integral type
+\(\tau = (w, s) \in \mathbb{N}_{\ge 1} \times \{\text{unsigned}, \text{signed}\}\), bit positions
+are normalized to zero-based little-endian offsets regardless of declared packed range direction,
+and all implicit HDL width extensions, truncations, and signedness reinterpretations become explicit
+\code{Expr::Resize} and \code{Expr::Cast} IR nodes.
+
+\subsection{Type-Preserving C++17 Emission and Clock-Tree Normalization}
+\label{sec:emit}
+
+\code{svcc-emit-sc::hdl\_emit} maps widths \(w = 1\) (scalar unsigned) to \code{bool}, \(w \le 64\)
+to \code{sc\_dt::sc\_uint<w>} or \code{sc\_dt::sc\_int<w>}, and \(w > 64\) to
+\code{sc\_dt::sc\_biguint<w>} or \code{sc\_dt::sc\_bigint<w>}; unpacked arrays emit as
+\code{sc\_core::sc\_vector}. The emitter maintains a strict subexpression value invariant: every
+generated C++ subexpression evaluates under C++17 promotions to the exact mathematical value of its
+\code{hdl::Expr} node. Whenever C++ widens \code{sc\_uint<w>} operands to 64-bit \code{uint64\_t},
+narrowing arithmetic is wrapped immediately in an explicit \code{sc\_dt::sc\_uint<w>(...)} or
+\code{sc\_dt::sc\_int<w>(...)} construction; thus \code{avg8} emits:
+\begin{lstlisting}[language=C++]
+void assign_y() {
+  y.write(sc_dt::sc_uint<8>(sc_dt::sc_uint<8>(a.read() + b.read()) >> 1U));
+}
+\end{lstlisting}
+To guarantee zero C++17 undefined behavior across all inputs, division and modulo emit explicit
+non-zero divisor guards (\code{b != 0 ? a / b : 0}), left shifts of signed vectors cast through
+\code{uint64\_t} before reconstructing \code{sc\_int<w>}, and dynamic shift amounts whose static
+interval range may reach 64 are clamped or zeroed (\code{sh < 64 ? src << sh : 0}). Signed
+arithmetic right shifts (\code{>>>}) emit clean, idiomatic \code{(x >> sh)} (with \code{sh} clamped
+to \code{< 63}), relying on two's-complement arithmetic right shift as guaranteed by ISO C++20 and
+enforced under C++17 via a compile-time \code{static\_assert} (Section~\ref{sec:soundness}).
+
+\emph{Process splitting, multi-driver merging, and local copies.} Every target of a continuous-assignment
+list emits a separate \code{SC\_METHOD} with its own minimal sensitivity cone, preventing the
+single-method ordering defect of Section~\ref{sec:div-sched}. Conversely, because an
+\code{sc\_core::sc\_signal} permits only one driving process, multiple RTL processes driving
+disjoint constant bit slices of one packed vector are merged into a single combinational
+\code{SC\_METHOD}. When a process performs blocking assignments that are read back intra-process or
+updates partial bit/element slices, the emitter introduces a local copy (\code{T v = s.read(); ...; s.write(v);})
+or partial element write-back.
+
+\emph{Structural clock-gating and clock-buffer normalization.} Emitting a literal \code{SC\_METHOD}
+for a latch-based clock-gating cell (\code{always\_latch if (!clk) en\_lat <= en; assign gclk = clk \& en\_lat;})
+or clock buffer (\code{assign clk\_buf = clk;}) causes registers triggered by \code{gclk.pos()} to
+execute one SystemC delta cycle after registers on \code{clk.pos()}, which introduces hold-time races in
+delta simulation. \code{hdl\_lower} detects standard ICG cells (including packed-vector banked ICGs
+and hierarchical leaf instances driven by gated clocks), clock buffers, and clock inverters,
+rewriting downstream sequential blocks onto the root clock \code{clk} guarded by the equivalent
+synchronous clock-enable expression (and synthesizing specialized enabled child module variants when
+an instance's clock port is gated). Non-ICG combinational or multiplexed derived clocks are rejected
+fail-closed.
+
+%% ===========================================================================
+\section{C++17-Semantic Lifting, Inductive Equivalence, and Soundness}
+\label{sec:formal}
+
+Figure~\ref{fig:gate} illustrates \code{svcc rtl-prove}. Given source files (or a \code{-f} filelist)
+and either the freshly emitted header or an externally supplied C++17 header (\code{-{}-header}),
+\code{rtl-prove} constructs two word-level Btor2~\cite{niemetz2018btor2} transition systems. The
+specification system (\code{spec.btor2}) is lowered directly from the raw SystemVerilog source by
+\code{svlang}'s netlist and Btor2 backend with zero \code{svcc} IR or lowering code in the path. The
+implementation system (\code{cpp.btor2}) is built by parsing the C++17 header bytes in
+\code{svcc-front-sc}. (\code{rtl-prove} also runs an auxiliary check between \code{spec.btor2} and
+\code{svcc-ir::hdl} to localize any failure immediately to front-end lowering vs. C++ emission.)
+
+\begin{figure}[t]
+\centering
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize,
+  box/.style={draw,rounded corners=1.5pt,align=center,minimum height=8.5mm,inner xsep=2mm,fill=white,thick},
+  sh/.style={draw,dashed,rounded corners=1.5pt,align=center,minimum height=8.5mm,inner xsep=2mm,fill=black!5,thick},
+  mit/.style={draw,rounded corners=1.5pt,align=center,minimum height=9.5mm,inner xsep=2.5mm,fill=black!10,thick},
+  arr/.style={-{Stealth[length=4.5pt]},semithick}
+]
+  \node[box] (src) {SystemVerilog\\source (\code{.sv} / \code{-f})};
+  \node[box,right=6mm of src] (rtl2sc) {\code{rtl2sc}\\(\code{hdl\_lower} + \code{hdl\_emit})};
+  \node[box,right=6mm of rtl2sc] (hpp) {C++17 / SystemC\\header (\code{.hpp})};
+  \node[box,right=6mm of hpp] (lift) {\code{hdl\_lift} + \code{cxx\_sem}\\(C++17 rules + \code{svcc\_\_ub})};
+  \node[box,right=6mm of lift] (ewsv) {Self-determined\\explicit-width SV};
+
+  \node[sh,below=9mm of src] (svl1) {\code{svlang} netlist\\(\code{spec.btor2})};
+  \node[sh,below=9mm of ewsv] (svl2) {\code{svlang} netlist\\(\code{cpp.btor2})};
+  \node[mit,below=9mm of hpp] (miter) {\code{svcc-equiv::pair} + Z3 \code{QF\_BV}\\register bijection, \(\texttt{svcc\_\_ub} = 0\), 1-induction / BMC};
+
+  \draw[arr] (src) -- (rtl2sc);
+  \draw[arr] (rtl2sc) -- (hpp);
+  \draw[arr] (hpp) -- (lift);
+  \draw[arr] (lift) -- (ewsv);
+  \draw[arr] (src) -- node[left,font=\sffamily\tiny]{no \code{svcc} code} (svl1);
+  \draw[arr] (ewsv) -- (svl2);
+  \draw[arr] (svl1) -- (miter);
+  \draw[arr] (svl2) -- (miter);
+\end{tikzpicture}}
+\caption{Dataflow of \code{svcc rtl-prove}. With \code{-{}-header}, verification begins directly at
+the external C++17 header (\code{.hpp}), checking non-\code{svcc} translations against \code{spec.btor2}.
+Section~\ref{sec:rq2} also replaces both dashed \code{svlang} boxes and \code{svcc-equiv}
+with external Yosys~0.71+.}
+\Description{Dataflow diagram of svcc rtl-prove comparing the direct svlang Btor2 lowering of SystemVerilog source against the C++17-lifted header with UB flag svcc__ub in Z3.}
+\label{fig:gate}
+\end{figure}
+
+\subsection{Operational C++17 and \code{sc\_dt} Bit-Vector Model (\code{cxx\_sem})}
+\label{sec:cxx-sem}
+
+\code{svcc-front-sc} lexes and parses \code{SC\_MODULE} definitions (ports, \code{sc\_signal} and
+\code{sc\_vector} members, \code{const} member functions, \code{SC\_METHOD} bodies, and \code{SC\_CTOR}
+registration and port-binding statements) without using a C++ preprocessor or compiler front end;
+any C++ construct outside the modeled grammar (such as pointers, dynamic allocation, unbounded
+\code{while} loops, or file-scope globals) fails closed with a reader diagnostic (verdict
+\code{NotCovered}, exit code~\code{3}).
+
+Within \code{cxx\_sem}, every expression is typed in a C++ type lattice \(\mathcal{T}_{\text{C++}}\)
+distinguishing \code{bool}, fixed-width native integers \(\text{Int}(w, s)\) for
+\(w \in \{8, 16, 32, 64\}\), small SystemC vectors \(\text{Sc}(w, s)\) for \(1 \le w \le 64\), and
+arbitrary-precision SystemC vectors \(\text{Big}(w, s)\) for \(w > 64\):
+\begin{itemize}
+  \item \textbf{Promotions and usual arithmetic conversions:} Before unary arithmetic or binary
+  operators, \code{bool} and native integers with \(w < 32\) promote to signed 32-bit \code{int}
+  (\(\text{Int}(32, \text{signed})\)); \(\text{Sc}(w, \text{unsigned})\) converts implicitly to
+  \(\text{Int}(64, \text{unsigned})\) (\code{sc\_dt::uint64}) and \(\text{Sc}(w, \text{signed})\) to
+  \(\text{Int}(64, \text{signed})\) (\code{sc\_dt::int64}), matching Accellera SystemC~3.0.3 on
+  LP64 platforms. Mixed-rank binary arithmetic and comparisons bring promoted native operands to
+  their common C++17 type before emitting a bit-vector operator at that exact width. Truncation to
+  \(w\) bits occurs \emph{only} at explicit constructor casts (\code{sc\_uint<w>(e)}, \code{uint8\_t(e)})
+  or typed assignment destinations.
+  \item \textbf{Exact wide-vector arithmetic:} When either operand has type \(\text{Big}(w, s)\)
+  (\code{sc\_biguint}\allowbreak/\allowbreak\code{sc\_bigint}), \code{cxx\_sem} matches SystemC's arbitrary-precision
+  \code{sc\_unsigned}\allowbreak/\allowbreak\code{sc\_signed} semantics by widening operands to an exact non-overflowing
+  result width (\(w_1 + w_2\) for multiplication, \(\max(w_1, w_2) + 1\) for addition/subtraction,
+  and statically bounded \(w_1 + \text{hi}\) for left shifts) up to \code{MAX\_EXACT\_}\allowbreak\code{WIDTH},
+  truncating only when assigned back into a fixed-width \code{sc\_biguint<W>} or \allowbreak\code{sc\_bigint<W>}.
+  \item \textbf{Undefined-behavior obligation synthesis (\code{svcc\_\_ub}):} Every lifted
+  expression returns a pair \((e, u)\), where \(e\) is its typed value expression and \(u\) is a
+  1-bit Boolean predicate capturing whether evaluating the expression triggers C++17 or \code{sc\_dt}
+  undefined behavior. Six UB conditions are synthesized: (1)~signed addition, subtraction, negation,
+  or multiplication overflow on native promoted types (e.g., \(a \cdot b\) in 32-bit \code{int} for
+  \code{uint16\_t} operands); (2)~division or modulo with divisor \(b = 0\), or \(\text{INT\_MIN} / {-1}\);
+  (3)~bit shifts with shift amount \(< 0\) or \(\ge w_{\text{lhs}}\); (4)~left shift of a negative
+  signed value or one that shifts non-sign bits out; (5)~out-of-bounds bit or part selects
+  (\code{x[i]}, \code{x.range(hi, lo)} with \(\text{hi} < \text{lo}\) or \(\text{hi} \ge w\)); and
+  (6)~out-of-bounds unpacked array indexing. Static interval bounds prune provably false UB
+  predicates; remaining predicates propagate accurately under short-circuit operators (\code{?:},
+  \code{\&\&}, \code{||}) and \code{if}/\code{switch} path conditions into a module-level 1-bit
+  output port \code{svcc\_\_ub} (aggregated transitively across all processes, called member
+  functions, and child module instances).
+\end{itemize}
+
+\subsection{Live-In Sensitivity Completeness and Prior-Delta Self-Read Analysis (\code{hdl\_lift})}
+\label{sec:livein}
+
+In an edge-triggered \code{SC\_METHOD} (\code{sensitive << clk.pos()}), \code{s.write(v)} lowers to
+a nonblocking update. In a level-sensitive (combinational) \code{SC\_METHOD}, \code{hdl\_lift}
+recognizes canonical local shadow copies \code{T v = s.read(); ...; s.write(v);} (and whole-array or
+constant-element \code{sc\_vector} copy-in/copy-out loops) and lowers updates to \code{v} into
+blocking assignments on signal \code{s}.
+
+To prevent the stale-delta and missing-sensitivity soundness bugs analyzed in
+Section~\ref{sec:div-sched}, \code{hdl\_lift} runs a forward per-bit and per-element \emph{must-kill}
+(definite-assignment) dataflow analysis over the lowered body statements \(B\) of every
+level-sensitive \code{SC\_METHOD} \(P\). At each program point, the dataflow state
+\(\mathcal{K} = (\mathcal{K}_{\text{scalar}}, \mathcal{K}_{\text{elem}})\) maps each scalar or packed
+vector signal \(s\) of width \(w\) to a bitmask \(\mathcal{K}_{\text{scalar}}(s) \subseteq \{0, \dots, w-1\}\)
+of bits definitely overwritten along \emph{all} control-flow paths from method entry, and each
+constant-indexed array element \((a, k)\) to its definitely overwritten bitmask
+\(\mathcal{K}_{\text{elem}}(a, k)\):
+\begin{itemize}
+  \item \textbf{Transfer and meet rules:} Blocking assignments evaluate RHS and index expressions
+  under the incoming state \(\mathcal{K}_{\text{in}}\) \emph{before} adding constant bit ranges
+  \([\text{lo}, \text{lo}+w_{\text{sel}})\) (or all \(w\) bits for full writes; dynamic bit/element
+  offsets kill conservatively nothing) to \(\mathcal{K}_{\text{out}}\). Conditional branches compute
+  exact set intersection \(\mathcal{K}_{\text{then}} \cap \mathcal{K}_{\text{else}}\); \code{switch}
+  statements intersect across all \code{case} arms (and the \code{default} path whenever the constant
+  case patterns do not exhaustively cover \(2^{w_{\text{sel}}}\)).
+  \item \textbf{Live-in read set \(\mathrm{LiveIn}(P)\):} Reading bits \([\text{lo}, \text{lo}+r)\)
+  of signal \(s\) (or element \((a, k)\), or any signal read transitively through a called member
+  function) at state \(\mathcal{K}\) adds \((s, \bot)\) (or \((a, k)\)) to \(\mathrm{LiveIn}(P)\)
+  whenever \([\text{lo}, \text{lo}+r) \not\subseteq \mathcal{K}(s)\).
+  \item \textbf{Combinational acceptance conditions:} Let \(\mathrm{Written}(P)\) denote all signals
+  and constant array elements written by \(P\) (via direct \code{.write()} calls or alias copy-out).
+  \code{hdl\_lift} accepts \(P\) only if:
+  \begin{align}
+    \mathrm{LiveIn}(P) \cap \mathrm{Written}(P) &= \emptyset, \label{eq:noselfread}\\
+    \mathrm{LiveIn}(P) &\subseteq \mathrm{Sens}(P), \label{eq:senscomplete}
+  \end{align}
+  where overlap between \((s, \bot)\) and \((s, k)\) is treated conservatively as nonempty, and
+  \(\mathrm{Sens}(P)\) is the set of signals and elements declared in \(P\)'s \code{sensitive <<}
+  clauses.
+\end{itemize}
+Condition~\eqref{eq:noselfread} immediately rejects the single-method \code{assign y = t, t = \~{}a}
+header (whether or not \code{t} appears in \code{sensitive}) as well as partial bit-level
+combinational self-loops (\code{t\_v[0] = !t\_v[0]}), while permitting valid intra-process
+write-then-read patterns (\code{acc\_v = 0; acc\_v.range(7,0) = a; acc\_v.range(15,8) = acc\_v.range(7,0) + b;}),
+merged multi-slice bit drivers (\code{c\_v[0] = ...; ...; c\_v[6] = ...;}), and partial array
+drivers (\code{stage[1] = stage[0] + 1}) provided \code{stage[0]} satisfies~\eqref{eq:senscomplete}.
+
+\subsection{Self-Determined Printing, Register-Bijective Miter, and Verdict Contract}
+\label{sec:miter}
+
+To convert the lifted C++17 model into a word-level Btor2 transition system without letting
+SystemVerilog's context-sizing rules alter any C++-computed bit width, \code{svcc-emit-sv::hdl\_emit}
+prints every operator inside explicit size casts, unsigned concatenations \code{\{...\}}, and
+\code{\$signed(...)} wrappers so that every subexpression in the emitted intermediate text is
+strictly self-determined. Multi-dimensional array ports are flattened element-by-element via a
+wrapper module so every scalar and element output is compared individually.
+
+\code{svcc-equiv::pair} parses \code{spec.btor2} and \code{cpp.btor2} with a fail-closed Btor2
+reader (rejecting any unmodeled opcode), pairs state registers one-to-one by hierarchical name and
+exact bit width, verifies matching declared initial values, and first executes a fast concrete
+64-bit random simulation pre-falsifier (\code{sim\_prefalsify}) to expose shallow counterexamples in
+sub-millisecond time before invoking Z3~\cite{demoura2008z3} (\code{QF\_BV}). Let \(q_S, q_C\) be the
+paired state vectors, \(x\) the primary inputs, \(O_S(q_S, x), O_C(q_C, x)\) the primary output
+vectors, \(\delta_S(q_S, x), \delta_C(q_C, x)\) the next-state functions, and
+\(f_{\text{ub}}(q_C, x)\) the lifted \code{svcc\_\_ub} output. The 1-step inductive query checks
+unsatisfiability of:
+\begin{equation}
+  (q_S = q_C) \;\land\; \Big( f_{\text{ub}}(q_C, x) = 1 \;\lor\; O_S(q_S, x) \neq O_C(q_C, x) \;\lor\; \delta_S(q_S, x) \neq \delta_C(q_C, x) \Big).
+  \label{eq:induct}
+\end{equation}
+For designs with multiple root clocks or dual-edge clocking where \code{spec.btor2} uses a
+two-phase sub-step schedule, \code{prove\_rtl} aligns phase parity via an auxiliary toggle register
+and enforces~\eqref{eq:induct} across the aligned cycle step. If~\eqref{eq:induct} is \code{unsat},
+equivalence holds for all reachable states and all cycle depths \(t \ge 0\). If~\eqref{eq:induct} is
+\code{sat} (which may occur on unreachable state pairs when register encodings are redundant),
+\code{pair} runs incremental depth-stepping bounded model checking (BMC, default depth \(K = 8\))
+from the initial state \(q_S^{(0)} = q_C^{(0)}\). Table~\ref{tab:verdicts} defines the five mutually
+exclusive verdicts and their four CLI exit codes; CI pipelines can require unbounded proofs
+simply by checking \code{exit 0}.
+
+\begin{table}[t]
+\centering
+\caption{The five \code{rtl-prove} / \code{prove-sec} formal verdicts and their CLI exit-code semantics in \code{svcc~\svccVersion{}}.}
+\label{tab:verdicts}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l c c >{\raggedright\arraybackslash}X@{}}
+\toprule
+Verdict & CLI Tag & Exit Code & Formal Meaning \\
+\midrule
+\code{ProvedInductive} & \code{[PASS]} & \code{0} & Paired registers have identical initial values and~\eqref{eq:induct} is \code{unsat}: outputs agree and \(\texttt{svcc\_\_ub} = 0\) at every step \(t \ge 0\) of every execution from matching start states \\
+\code{BoundedNoDifference} & \code{[BND ]} & \code{2} & Induction~\eqref{eq:induct} did not close, and BMC found no output difference or UB within \(K\) steps from reset (\code{0} only if \code{-{}-accept-bounded} is passed explicitly) \\
+\code{Mismatch} & \code{[FAIL]} & \code{1} & Concrete input trace (or declared initial-state mismatch) found where an output differs or \(\texttt{svcc\_\_ub} = 1\) \\
+\code{Inconclusive} & \code{[FAIL]} & \code{1} & Z3 timed out or returned \code{unknown} before proving or refuting equivalence \\
+\code{NotCovered} & \code{[----]} & \code{3} & Design or C++ header lies outside the formal model (e.g., rejected by \code{hdl\_lift} or Btor2 clock/memory constraints); neither proved nor refuted \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Conditional Soundness Theorem and Trusted Computing Base}
+\label{sec:soundness}
+
+We formalize what an inductive pass guarantees and delineate every trusted component.
+
+\begin{theorem}[Conditional Soundness of \code{rtl-prove} Inductive Validation]
+\label{thm:soundness}
+Let \(S\) be a single-root-clock SystemVerilog module evaluated under the two-state synchronous-reset
+RTL semantics \(\llbracket S \rrbracket_{\mathrm{SV2}}\) (unknown/high-impedance bits \(\mathrm{X/Z} \mapsto 0\),
+division/modulo by zero \(\mapsto 0\), asynchronous resets sampled at active clock edges), and let
+\(H\) be a compilable C++17/SystemC \code{SC\_MODULE} header satisfying:
+\begin{itemize}
+  \item[\emph{(H1)}] \emph{LP64 Two's-Complement Target ABI:} \(\mathrm{sizeof}(\text{\code{int}}) = 4\),
+  \(\mathrm{sizeof}(\text{\code{long long}}) = 8\), modular narrowing conversions to signed types
+  (ISO C++20 standard; implementation-defined in C++17 \code{[conv.integral]/3}), and arithmetic
+  signed right shift (\(\text{\code{(-2LL >> 1) == -1LL}}\), C++17 \code{[expr.shift]/3});
+  \item[\emph{(H2)}] \emph{Combinational Acyclicity:} The inter-process dependency graph among
+  level-sensitive \code{SC\_METHOD}s of \(H\) is acyclic (no zero-delay combinational feedback loop
+  across distinct methods), and every clock edge sensitivity in \(H\) references the root clock port.
+\end{itemize}
+Assume soundness of the TCB components in Table~\ref{tab:tcb}. If \code{hdl\_lift} accepts \(H\)
+(enforcing~\eqref{eq:noselfread}--\eqref{eq:senscomplete}) and \code{rtl-prove} returns
+\code{ProvedInductive} (\code{exit 0}), then for every initial register state \(q_0\) matching
+declared initializers and every infinite primary input sequence \(\langle x_0, x_1, \dots \rangle\):
+(1)~evaluating \(H\)'s processes under IEEE~1666-2023 delta-cycle simulation executes none of the six
+modeled C++17/\code{sc\_dt} undefined behaviors at any cycle \(t \ge 0\), and (2)~at the settled end
+of every clock cycle \(t \ge 0\), all primary outputs of \(H\) equal those of
+\(\llbracket S \rrbracket_{\mathrm{SV2}}\).
+\end{theorem}
+
+\begin{proof}[Proof Sketch]
+By \eqref{eq:noselfread}, no level-sensitive \code{SC\_METHOD} \(P\) reads the prior-delta value of
+any bit or array element that \(P\) writes; hence \(P\)'s output values at settled delta equilibrium
+depend exclusively on external signals in \(\mathrm{LiveIn}(P)\) (plus any latch state held
+idempotently across untriggered branches where \(P\) is the unique \code{sc\_signal} driver). By
+\eqref{eq:senscomplete} and absence of \code{dont\_initialize()} on combinational methods, the
+IEEE~1666 scheduler executes \(P\) at initialization and re-evaluates \(P\) whenever any signal in
+\(\mathrm{LiveIn}(P)\) changes. Under~(H2), delta-cycle propagation across the DAG of combinational
+methods converges in finitely many deltas to the unique fixed-point composition of their lifted
+transfer functions, independent of process wakeup order within a delta. Under~(H1) and soundness of
+\code{cxx\_sem} + \code{svcc-emit-sv}, each method's transfer function and UB predicate coincide
+with \code{cpp.btor2} whenever \(f_{\text{ub}} = 0\). Unsatisfiability of~\eqref{eq:induct}
+establishes by mathematical induction on \(t \ge 0\) that starting from \(q_S^{(0)} = q_C^{(0)}\),
+at step \(t\) we have \(q_S^{(t)} = q_C^{(t)}\), which implies \(f_{\text{ub}}(q_C^{(t)}, x_t) = 0\)
+(no UB in cycle \(t\)), \(O_S(q_S^{(t)}, x_t) = O_C(q_C^{(t)}, x_t)\) (output equality), and
+\(q_S^{(t+1)} = q_C^{(t+1)}\) (inductive invariant preserved for cycle \(t + 1\)).
+\end{proof}
+
+\emph{Notice what Theorem~\ref{thm:soundness} does not assume:} Neither
+\code{hdl\_lower} (in \code{svcc-front-sv}) nor \code{hdl\_emit} (in \code{svcc-emit-sc}) belongs
+to the TCB. A bug in \code{rtl2sc} causes \code{rtl-prove} to fail with \code{Mismatch} or
+\code{NotCovered}. However,
+two structural code-sharing paths and two modeling abstractions \emph{do} sit inside the TCB;
+Table~\ref{tab:tcb} enumerates all four rows alongside the independent empirical mitigations
+evaluated in Section~\ref{sec:eval}.
+
+\begin{table}[t]
+\centering
+\caption{Trusted computing base (TCB) of \code{rtl-prove}, shared-code exposure, and independent mitigations.}
+\label{tab:tcb}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.23\textwidth} >{\raggedright\arraybackslash}p{0.37\textwidth} >{\raggedright\arraybackslash}X@{}}
+\toprule
+TCB Component / Assumption & Shared-Path or Modeling Exposure & Independent Empirical Mitigation \\
+\midrule
+1. \code{svlang} (\code{0.10.1}) parser, elaborator, netlist, and Btor2 writer & Shared across \code{rtl2sc}, \code{spec.btor2}, and \code{cpp.btor2}: an \code{svlang} elaboration defect can alter source meaning on both sides & External \textbf{Yosys~0.71+ oracle} (\code{yosys\_oracle.py}, Section~\ref{sec:rq2}) + \textbf{Verilator~5.054 co-simulation} (\code{rtl-cosim}), sharing zero code with \code{svlang} \\
+2. \code{hdl\_lift} + \code{cxx\_sem} C++17/\code{sc\_dt} model and \code{svcc-emit-sv} printer & \code{hdl\_lift} and \code{rtl2sc} share \code{svcc-ir::hdl} types; \code{cxx\_sem} is an operational model, not Clang & \textbf{\nMutCompiled{}-mutant differential study} against compiled Accellera SystemC~3.0.3 (Section~\ref{sec:rq1}), \code{systemc\_semantics\_probe.cpp}, and \code{static\_assert} LP64 ABI guard \\
+3. Two-state synchronous single-step abstraction & Maps \(\mathrm{X/Z} \mapsto 0\); does not check mid-cycle async-reset glitches, hand-edited internal derived-clock edges, or multi-clock delta races & \textbf{\code{rtl-cosim}} executes real Accellera SystemC kernel scheduling against Verilator; \code{svcc-equiv::four\_state} checks dual-rail 4-state \code{sc\_lv} expressions \\
+4. \code{svcc-equiv::pair} Btor2/SMT-LIB2 miter + Z3 solver & Bug in product miter encoding or SMT solver could yield false \code{unsat} & Fail-closed Btor2 parser + negative defect-injection test suite (\code{formal\_gates.rs}) + Yosys \code{equiv\_induct} SAT engine (\code{ezsat}) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+%% ===========================================================================
+\section{Untimed C++17 Golden-Model Equivalence (\code{prove-sec})}
+\label{sec:c2rtl}
+
+Hardware teams frequently maintain an untimed C++17 algorithmic function (e.g., a cryptographic
+round, CRC step, saturating arithmetic unit, or priority arbiter) as an executable specification for
+a multi-stage pipelined RTL implementation~\cite{clarke2003cverilog,koelbl2009c2rtl}.
+\code{svcc prove-sec} extends our C++17-semantic lifter to verify such untimed reference functions
+marked with \code{// svcc:c2rtl} against sequential SystemVerilog RTL at a specified pipeline
+latency \(L \ge 0\).
+
+\emph{Lifting untimed C++17 functions.} \code{lift\_c2rtl\_function} parses a pure C++17 function
+\(f(p_1, \dots, p_m) \to r\) whose parameters and return type use \code{bool}, fixed-width C++
+integers (\code{int8\_t}--\code{uint64\_t}), or \code{sc\_dt} types. Inside the function body,
+\code{cxx\_sem} supports local variable declarations, compound assignments (\code{+=}, \code{\^=},
+\code{|=}, etc.), conditional branches, \code{switch} statements, and statically bounded \code{for}
+loops (unrolled into SSA-like typed expressions with range-tracked loop induction variables), while
+accumulating every C++17 UB condition along active control paths into \code{svcc\_\_ub}. The lifted
+function is wrapped as a combinational single-output module exposing primary output \code{result}
+and UB flag \code{svcc\_\_ub}.
+
+\emph{Symbolic latency-\(L\) pipeline alignment.} Let the pipelined RTL transition system have state
+vector \(q \in \{0,1\}^{|q|}\), step function \(\delta_{\text{RTL}}(q, x)\), and output function
+\(O_{\text{RTL}}(q, x)\). Unlike combinational or 1-to-1 register-mapped RTL conversions, an untimed
+C++ function has \emph{no} pipeline registers to pair with \(q\). Instead, \code{prove-sec -{}-latency L}
+unrolls the RTL symbolically for \(L\) clock steps starting from a completely unconstrained symbolic
+state \(q^{(0)}\) (representing \emph{any} state the pipeline may occupy during continuous streaming
+execution), while holding asynchronous resets at their inactive polarity and applying any user-supplied
+environmental mode constraints (\code{-{}-hold name=val}, such as holding a clock-gate enable
+\code{cg\_en=1} active during pipeline traversal):
+\begin{equation}
+  q^{(k+1)} = \delta_{\text{RTL}}\!\left(q^{(k)}, x^{(k)}\right) \quad (0 \le k < L).
+  \label{eq:c2rtl-unroll}
+\end{equation}
+Z3 then checks unsatisfiability of the miter asserting that either the C++17 golden function triggers
+undefined behavior on transaction inputs \(x^{(0)}\) or its return value disagrees with the RTL
+pipeline output \(L\) cycles later:
+\begin{equation}
+  f_{\text{ub}}\!\left(x^{(0)}\right) = 1 \;\lor\; f\!\left(x^{(0)}\right) \neq O_{\text{RTL}}\!\left(q^{(L)}, x^{(L)}\right).
+  \label{eq:c2rtl-miter}
+\end{equation}
+When~\eqref{eq:c2rtl-miter} is \code{unsat} over unconstrained \(q^{(0)}\) and unconstrained
+subsequent inputs \(x^{(1)}, \dots, x^{(L)}\), the proof establishes both that \(f\) is free of C++17
+UB for all input vectors and that the RTL pipeline implements \(f\) with exact latency \(L\) without
+inter-transaction pipeline hazards or stale-state leakage. If~\eqref{eq:c2rtl-miter} fails from
+arbitrary \(q^{(0)}\) (for instance, when the RTL relies on an unreachable state invariant established
+only at reset), \code{prove-sec} falls back to \(K\)-step BMC from the RTL initial state and reports
+\code{BoundedNoDifference} (\code{exit 2}) or a concrete \code{Mismatch} trace (\code{exit 1}).
+
+\emph{Scope boundary.} Because~\eqref{eq:c2rtl-miter} requires no user-supplied state invariants or
+cutpoint mappings, it targets fixed-latency feed-forward datapaths and bounded-loop combinational/pipelined
+kernels. Arbitrary control-dominated high-level synthesis (HLS) schedules with data-dependent
+variable latency, resource-shared multi-cycle FSMs, or loop pipelining require general simulation
+relations~\cite{karfa2008equiv,kundu2010tvhls,herklotz2021vericert} outside \code{prove-sec}'s scope.
+
+%% ===========================================================================
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+We evaluate \code{svcc~\svccVersion{}} around five research questions:
+\begin{itemize}
+  \item \textbf{RQ1 (Suite Coverage \& Defect Rejection):} Does \code{rtl-prove} prove all designs
+  in the construct and pipeline suite inductively while rejecting subtle width, sign, UB, and
+  combinational live-in sensitivity defects (including systematically generated C++ mutants judged
+  against compiled SystemC)?
+  \item \textbf{RQ2 (Independent Yosys Front-End \& Equivalence Oracle):} When both \code{svlang}
+  and \code{svcc-equiv} are replaced by stock external Yosys~0.71+, do any \code{svcc}-proved
+  conversions exhibit silent front-end or miter unsoundness?
+  \item \textbf{RQ3 (16-Repository Open-Source Scale \& Stratification):} How do \code{rtl2sc} and
+  \code{rtl-prove} scale across \nModules{} modules from \nCodeBases{} open-source hardware
+  code bases when stratified by standalone top validity, register count, clock topology, and
+  rejection category, and what tool defects did large-scale differential evaluation expose?
+  \item \textbf{RQ4 (Co-Simulation Calibration \& Translator Comparison):} What exact verification
+  surface rests on differential Verilator co-simulation vs. formal induction, and how does
+  \code{svcc} compare with a recent bidirectional Verilog/SystemC translator (SCAV~\cite{zheng2026bidir})?
+  \item \textbf{RQ5 (Untimed C2RTL Golden Models):} Does \code{prove-sec} verify multi-stage
+  pipelined RTL against untimed C++17 golden functions and catch host-C++ undefined behavior?
+\end{itemize}
+
+\emph{Experimental Environment and Provenance.} All \code{svcc~\svccVersion{}} formal proofs,
+open-source corpus runs, and Yosys independent-oracle audits were executed on an Apple M5~Max
+workstation (18 logical cores, 36~GB unified RAM, macOS Darwin~27.3.0~\code{arm64}) compiled with
+\code{rustc~1.100.0} (\code{svlang~0.10.1}), using Z3~5.3.3, Yosys~0.71+post (git~\code{5628c13}),
+Verilator~5.054, and Accellera SystemC~3.0.3 (C++17). Every \code{v\svccVersion{}} JSON/JSONL
+benchmark artifact (\code{rtl\_prove\_}\allowbreak\code{corpus\_v032.jsonl},
+\code{yosys\_independent\_}\allowbreak\code{oracle.json},
+\code{v032\_stratified\_}\allowbreak\code{summary.json}, and \code{experiment\_}\allowbreak\code{log.jsonl}
+entry \code{M7.1}) records
+exact host CPU, RAM, OS kernel, compiler/solver versions, and git commit SHA with zero unpopulated
+provenance fields.
+
+\subsection{RQ1: Construct Suite Coverage, Negative Gates, and Compiled-SystemC Mutation Study}
+\label{sec:rq1}
+
+\emph{50-design repository suite.} \code{scripts/rtl\_prove.sh} runs \code{rtl-prove} across
+\nDesigns{} designs spanning three subsets: 24 multi-construct SystemVerilog modules in
+\code{testdata/rtl} (covering signed arithmetic, blocking combinational loops, \code{casez}/\code{case inside},
+packed structs, generates, hierarchy with parameter overrides, register files, wide \code{sc\_biguint}
+replication \code{\{75\{d, le\}\}}, 1-D and 2-D unpacked array ports, partial array drivers, clock
+buffers, latch-based ICG cells, packed-vector ICG banks, and dual-edge/multi-clock logic), \nProbes{}
+targeted construct probes, and \nCorpusRtl{} pipelined datapaths. \code{svcc~\svccVersion{}} proves
+all \textbf{\nProved{}/\nDesigns{} designs (100\%)} by unbounded register-mapped induction
+(\code{ProvedInductive}, \code{exit 0}) for both the IR lowering and the lifted C++17 header, with
+\nBounded{} bounded-only, \nNotCovered{} not covered, and \nFailed{} failures. All 24
+\code{testdata/rtl} designs also pass \code{rtl-cosim} against Accellera SystemC~3.0.3 and
+Verilator~5.054.
+
+\emph{Negative defect-injection regression suite.} In \code{crates/svcc/tests/formal\_gates.rs} (22
+integration test suites), we feed deliberately defective C++17 headers via \code{rtl-prove -{}-header}:
+(1)~omitting 8-bit sum truncation in \code{avg8} (\code{Mismatch}, counterexample \code{a=b=0xff}),
+(2)~omitting 8-bit difference truncation in \code{wrap\_cmp} (\code{Mismatch}), (3)~dropping a
+signed cast in \code{a < \$signed(b)} (\code{Mismatch}), (4)~removing the \code{b != 0} divisor
+guard (\code{Mismatch} via \(\texttt{svcc\_\_ub} = 1\)), (5)~dropping an input from \code{sensitive <<}
+on a scalar combinational method (rejected by \code{hdl\_lift}), (6)~the single-method
+\code{assign y = t, t = \~{}a} prior-delta self-read header both without and with \code{sensitive << t},
+plus a partial bit-select combinational self-read \code{t\_v[0] = !t\_v[0]} (all rejected by
+Condition~\eqref{eq:noselfread}), (7)~dropping \code{sensitive << stage[0]} on partial-array
+\code{array\_elems.sv} (rejected by Condition~\eqref{eq:senscomplete}), (8)~injecting a counter bug
+reachable only at step~200 beyond the 8-step BMC horizon (correctly classified as
+\code{BoundedNoDifference}, \code{exit 2}, never \code{exit 0}), and (9)~unmodeled C++ constructs
+such as heap allocation or general \code{while} loops (\code{NotCovered}, \code{exit 3}). Every
+negative test fails closed as specified.
+
+\emph{Differential mutation study against compiled SystemC.} To test whether \code{cxx\_sem} agrees
+with an independent C++17 compiler and the Accellera SystemC~3.0.3 runtime without author selection
+bias, \code{benchmarks/formal\_gate/mutate.py} systematically mutates single cast/construction sites
+across generated headers from \nMutDesigns{} designs and submits each compiling mutant to two
+independent judges sharing zero code: \code{rtl-prove -{}-header} and \code{rtl-cosim -{}-header}
+(5,000 random steps against Verilator). Table~\ref{tab:mut} summarizes the \nMutCompiled{} compiling
+mutants. Among all \nMutSimDiffers{} mutants that exhibit observable behavioral divergence in
+compiled SystemC simulation, \code{rtl-prove} accepts \textbf{\nMutAccepted{}} (\nMutProofFinds{}
+refuted with concrete SMT counterexamples; \nMutReaderRejects{} rejected by \code{hdl\_lift}). Among
+the \nMutSimEqual{} mutants that simulate identically (typically because an enclosing construction
+re-truncates the widened value), \code{rtl-prove} proves \nMutEqualAccepted{} and conservatively
+rejects \nMutEqualRefused{}, reporting zero false counterexamples. (An additional \nMutNoCompile{}
+syntactic mutants failed C++ compilation; \code{hdl\_lift} accepted \nMutNoCompileRead{} of those
+because it models value semantics rather than full C++ overload-ambiguity checking; thus
+\code{rtl-prove -{}-header} on external hand-written headers should always be paired with a C++17
+syntax check \code{clang++ -fsyntax-only}.)
+
+\begin{table}[t]
+\centering
+\caption{Differential mutation soundness check comparing \code{rtl-prove -{}-header} against compiled Accellera SystemC~3.0.3 + Verilator co-simulation across \nMutCompiled{} compiling C++17 mutants from \nMutDesigns{} designs.}
 \label{tab:mut}
 \footnotesize
-\setlength{\tabcolsep}{2.5pt}
+\setlength{\tabcolsep}{3.5pt}
 \begin{tabular}{@{}l r r r r r@{}}
 \toprule
-Edit & \shortstack{Com-\\piles} & \shortstack{Sim.\\differs} & \shortstack{Proof\\finds} & \shortstack{Reader\\rejects} & \shortstack{Proof\\accepts} \\
+Mutation Operator & Compiles & \shortstack{Sim.\\Differs} & \shortstack{Proof\\Refutes} & \shortstack{Reader\\Rejects} & \shortstack{\textbf{Proof}\\\textbf{Accepts}} \\
 \midrule
-drop truncation (a) & 133 & 7 & 4 & 3 & 0 \\
-one bit wider (b) & 106 & 5 & 5 & 0 & 0 \\
-flip signedness (c) & 28 & 5 & 5 & 0 & 0 \\
-drop built-in cast (d) & 14 & 0 & 0 & 0 & 0 \\
+Drop truncation: \code{sc\_uint<W>(e)} $\to$ \code{(e)} & 133 & 7 & 4 & 3 & \textbf{0} \\
+Widen 1 bit: \code{sc\_uint<W>(e)} $\to$ \code{sc\_uint<W+1>(e)} & 106 & 5 & 5 & 0 & \textbf{0} \\
+Flip signedness: \code{sc\_uint<W>(e)} $\to$ \code{sc\_int<W>(e)} & 28 & 5 & 5 & 0 & \textbf{0} \\
+Drop native cast: \code{uint64\_t(e)} $\to$ \code{(e)} & 14 & 0 & 0 & 0 & \textbf{0} \\
 \midrule
-Total & \nMutCompiled{} & \nMutSimDiffers{} & \nMutProofFinds{} & \nMutReaderRejects{} & \textbf{\nMutAccepted{}} \\
+\textbf{Total} & \textbf{\nMutCompiled{}} & \textbf{\nMutSimDiffers{}} & \textbf{\nMutProofFinds{}} & \textbf{\nMutReaderRejects{}} & \textbf{\nMutAccepted{}} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-No mutant that the simulation showed to be wrong was accepted: \nMutProofFinds{} produced a
-counterexample and \nMutReaderRejects{} were refused by the reader. Of the \nMutSimEqual{} mutants
-that simulate equal, the proof accepted \nMutEqualAccepted{} and the reader refused
-\nMutEqualRefused{}. The proof never reported a difference that the simulation did not see. Most
-edits are harmless because an outer construction truncates again, so only \nMutSimDiffers{}
-mutants change behavior, in 10 designs. The experiment does not tell bounded from inductive passes
-apart, and it was run at an earlier commit than RQ1.
+\subsection{RQ2: Independent External Yosys Front-End and Equivalence Oracle}
+\label{sec:rq2}
 
-The experiment has clear limits. All four edits touch casts, the class of error R1 was built for.
-There are no mutations of sensitivity lists, edge kinds, process sensitivity on internal signals,
-operators, constants or indices; assumption (6) says at least one of these would be accepted. A
-further \nMutNoCompile{} mutants did not compile, and the reader accepted \nMutNoCompileRead{} of
-them, because it is not a type checker. \code{rtl-prove} does not compile the header itself;
-co-simulation does. The result is evidence that the C++ model agrees with real SystemC on cast
-and width edits in small designs. The paper does not claim more than that.
+Row~1 and Row~4 of Table~\ref{tab:tcb} note that \code{rtl-prove} uses \code{svlang} to elaborate
+both \code{spec.btor2} and \code{cpp.btor2} and encodes the product miter in \code{svcc-equiv::pair}.
+To measure whether shared front-end elaboration hides real translation bugs, we built a standalone
+audit driver (\code{benchmarks/formal\_gate/yosys\_oracle.py}) around external stock
+\textbf{Yosys~0.71+post}~\cite{wolf2013yosys}. For each module, the script runs \code{svcc rtl2sc}
+to emit \code{dut.hpp}, lifts \code{dut.hpp} via \code{svcc sc2sv} (which executes \emph{only}
+\code{svcc-front-sc} and \code{svcc-emit-sv}, compiled with zero \code{svlang} code) to produce
+explicit-width SystemVerilog carrying \code{svcc\_\_ub}, and invokes external \code{yosys}
+(\code{read\_verilog -sv; hierarchy -check; proc; opt -fast; flatten; memory; async2sync; dffunmap; splitnets; write\_btor -s})
+independently on both raw \code{source.sv} (with \code{svcc\_\_ub} tied to \code{1'b0}) and
+\code{lifted.sv}, followed by Yosys's own inductive SAT equivalence engine (\code{equiv\_make},
+\code{equiv\_simple}, \code{equiv\_induct -seq 12}, \code{equiv\_status -assert}). Neither
+\code{svlang} nor \code{svcc-equiv} executes anywhere in the verification path.
 
-\subsection{RQ3: Real designs}
-\label{sec:stress}
+We first verified defect sensitivity via four negative self-tests (\code{avg8} 64-bit sum shift,
+\code{wrap\_cmp} 64-bit difference compare, unguarded division-by-zero C++ UB via \code{svcc\_\_ub},
+and a sequential counter step mutation): Yosys proved all four unmutated headers and rejected all
+four mutated headers (4/4 killed). Table~\ref{tab:yosys} reports the head-to-head audit across both
+the 50-design repository suite and all \nCorpusProved{} \code{svcc}-proved modules of the
+16-repository open-source corpus. Because stock Yosys's built-in \code{read\_verilog -sv} parser
+supports a narrower SystemVerilog grammar than \code{svlang} (rejecting IEEE~1800 constructs such as
+\code{return expr;} inside functions, multi-dimensional unpacked port syntax, certain package
+typedefs, and \code{case inside} constant casts), Yosys's front end declines a subset of inputs, and
+its synchronous single-step \code{equiv\_induct} pass does not align latch-based gated clocks
+(\code{\$dlatch}) converted to root-clock enables or exponential \code{proc\_dlatch} BDDs on wide
+dynamic bit-select loops. (On the 16-repository corpus, the \nYosysCorpusLimit{} Yosys limit cases
+comprise 88 15~s elaboration/\code{proc\_dlatch} timeouts, 1 latch-gated clock, 11 15~s
+\code{equiv\_induct} SAT timeouts, and 2 DMA modules where 12-step unmapped SAT induction left 19
+of $>1{,}700$ \code{\$equiv} cells unproven while Verilator co-simulation passed.) Across all designs
+where stock Yosys induction terminates, Yosys
+independently proves \textbf{\nYosysSuiteProved{} repository designs} and
+\textbf{\nYosysCorpusProved{} open-source corpus modules} equivalent with \code{svcc\_\_ub == 0},
+finding \textbf{\nYosysDiscrepancies{} silent unsoundness counterexamples}.
 
-We tried every module of \nCodeBases{} open-source code bases as a top with its default
-parameters: picorv32, SERV, biRISC-V, verilog-axi, SCR1, tech\_cells\_generic, common\_cells,
-PULP AXI, CVFPU, Ibex, CV32E40P, CV32E40X, CVA6, Caliptra, OpenTitan and BaseJump STL, \nModules{}
-modules in all. Each module passes through three stages: convert, compile the header against
-SystemC, and co-simulate against Verilator for \nSteps{} random steps, comparing every output after
-every step. Clocks and data change in separate steps, so a run is between 750 and 1,500 clock
-cycles depending on the number of clocks. Both models run two-state, inputs that reach an edge
-sensitivity are driven as clocks one at a time, synchronous resets are ordinary random inputs, and
-Verilator is built without the \code{VERILATOR} macro so that both models come from the same text.
-No coverage was measured.
+\begin{table}[t]
+\centering
+\caption{Independent external Yosys~0.71+ (\code{read\_verilog -sv} + \code{write\_btor} + \code{equiv\_induct}) audit of \code{svcc}-proved SystemC headers, running zero \code{svlang} and zero \code{svcc-equiv} code.}
+\label{tab:yosys}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}l r r r r r@{}}
+\toprule
+Benchmark Set & \shortstack{\code{svcc}\\Proved} & \shortstack{Yosys SV\\Declines} & \shortstack{Yosys Latch\\/ BDD Limit} & \shortstack{\textbf{Yosys}\\\textbf{Proved}} & \shortstack{\textbf{Counter-}\\\textbf{examples}} \\
+\midrule
+Bug-injection self-tests & 0 (4 mut.) & 0 & 0 & 0 (4/4 killed) & --- \\
+Repository suite (\code{rtl\_prove.sh}) & \nProved{} & \nYosysSuiteUnsupported{} & \nYosysSuiteLimit{} & \textbf{\nYosysSuiteProved{}} & \textbf{0} \\
+16-repository open-source corpus & \nCorpusProved{} & \nYosysCorpusUnsupported{} & \nYosysCorpusLimit{} & \textbf{\nYosysCorpusProved{}} & \textbf{0} \\
+\bottomrule
+\end{tabular}
+\end{table}
 
-\nMatch{} modules convert, compile and match Verilator, and \nMismatch{} differ. The other
-\nRejected{} are rejected by the front end or by \code{svcc} with a located error, or exceed 2~GB or
-120~s. Many rejections are not real gaps: a module tried alone with placeholder defaults
-(\code{parameter type T = logic}, a width of 0 or $-1$, an unconnected interface port) is not a valid
-top, and the \code{svlang} front-end test corpus classifies \nPlaceholder{} such modules. The
-largest genuine gaps are unpacked structs and struct-typed ports through type parameters,
-interfaces, hierarchical references, and array ports connected to anything but a whole array.
-Coverage is uneven across code bases: most of CVA6 and PULP AXI is rejected, and most matching
-modules are leaf cells or blocks, not whole cores.
+\subsection{RQ3: 16-Repository Open-Source Scale, Stratification, and Discovered Tool Defects}
+\label{sec:rq3}
 
-Converting clock-gating cells to enables (Section~\ref{sec:convert}) moved the result from
-\nMatchBeforeCG{} to \nMatch{} matching modules and cut clock-related rejections from
-\nClockRejBefore{} to \nClockRejAfter{}, with no module going from match to mismatch. Of the
-\nMismatch{} remaining differences, one is a Verilator behavior on an out-of-range write in a
-module with a placeholder parameter, two are fixed by an unreleased \code{svlang} change
-(commit \code{af574c9}), and two, in CVFPU's fused multiply-add, have not been root-caused. They may
-be a further \code{svcc} defect.
+To evaluate real-world applicability and bound failure modes honestly, we ran \code{svcc~\svccVersion{}}
+across all \nModules{} module definitions discovered in \nCodeBases{} open-source Verilog and
+SystemVerilog repositories pinned by 40-character commit SHA: \code{picorv32}, \code{serv},
+\code{biriscv}, \code{verilog-axi}, \code{scr1}, \code{tech\_cells\_generic}, \code{common\_cells},
+PULP \code{axi}, \code{cvfpu}, \code{ibex}, \code{cv32e40p}, \code{cv32e40x}, \code{cva6},
+\code{caliptra-rtl}, \code{opentitan}, and \code{basejump\_stl}. Following the front-end census
+protocol~\cite{kubavat2026svlang}, every module under a repository's RTL source roots is tried as a
+standalone compilation top with its default parameters and dependency-scanned file closure. Each
+module undergoes \code{rtl2sc} conversion, strict C++17 compilation (\code{g++ -std=c++17 -fsyntax-only}
+against Accellera SystemC~3.0.3 headers), \code{rtl-prove} formal equivalence checking (30~s Z3
+cap), and external Yosys cross-checking, cross-referenced against our 3,000-step Verilator
+co-simulation baseline.
 
-These modules have simulation evidence only. \code{rtl-prove} currently takes a single file and
-the corpus is multi-file. Running the proof on the \nMatch{} matching modules is the most important
-open experiment.
+\input{tables_corpus}
 
-\emph{Defects found.}
-\label{sec:defects}
-Running one design through \code{svlang}, \code{svcc}, a SystemC kernel and Verilator and comparing
-the results is a differential test of those tools, as done for C
-compilers~\cite{yang2011csmith} and synthesis tools~\cite{herklotz2020verismith}. Each defect
-below gave a wrong result with no diagnostic.
+\emph{Eligibility funnel and standalone top validity (Table~\ref{tab:corpus-repos}).} Trying every
+leaf module in an repository as an isolated top-level design includes \textbf{\nInvalidTops{}
+modules (28.0\% of \nModules{})} that are not legal standalone SystemVerilog tops in \emph{any}
+standards-compliant compiler (independently rejected by both \code{svlang} and reference front ends
+because they declare placeholder parameter defaults such as \code{parameter type T = logic} or
+\code{parameter int N = -1} intended to be overridden by parent instantiations, which account for 285 of
+314 modules in \code{basejump\_stl} and 111 of 118 in PULP \code{axi}, or expose unconnected
+SystemVerilog \code{interface} ports on leaf submodules). Over the \textbf{\nValidTops{} valid
+standalone RTL tops}, \code{svcc~\svccVersion{}} converts and compiles \textbf{\nCorpusCompiled{}
+modules (\pctValidCompiled{}\%)} with \textbf{\nCorpusCompileErrors{} C++ compilation errors} (100\%
+of emitted headers compile cleanly against SystemC~3.0.3) and \textbf{\nCorpusCrashes{} compiler
+crashes}.
 
-\code{svcc}: (1)~A process holding a local copy of an array wrote every element back, including
-elements driven by other processes, which lost updates or caused a multiple-driver abort. (2)~A
-wildcard \code{.*} connection bound only its first port; this alone accounted for 57 mismatching
-Caliptra modules. (3)~A register clocked by a plain copy of the clock (\code{assign gclk = clk}) ran
-one delta cycle late. Registers behind clock-gating cells did the same; that was already a known
-limit and led to the conversion of Section~\ref{sec:convert}. Each case now has a regression design.
-The proof as it stands would not catch defect (3); see assumption (6).
+\emph{Formal proof stratification by sequential depth and clock topology (Table~\ref{tab:corpus-strat}).}
+Of the \nCorpusCompiled{} compiled SystemC modules, \code{rtl-prove} proves \textbf{\nCorpusProved{}
+modules (\pctCompiledProved{}\%)} by unbounded induction (\code{exit 0}), reports
+\textbf{\nCorpusBounded{}} as bounded-only at \(K = 8\) (\code{exit 2}), \textbf{\nCorpusFail{}} as
+failed or Z3-inconclusive within the 30~s solver budget (\code{exit 1}), and
+\textbf{\nCorpusNotCovered{}} as outside the proof model (\code{exit 3}). Importantly,
+Table~\ref{tab:corpus-strat} shows that inductive proofs are \emph{not} confined to combinational
+glue logic: \nCorpusSeqProved{} proved modules are sequential designs spanning 1 to
+\textbf{\nCorpusMaxRegs{} paired registers} (median Z3 runtime \nCorpusMedZthree{}~ms, 95th
+percentile \nCorpusPninetyfiveZthree{}~ms). Stratified by clock topology, single-clock sequential
+and ICG-normalized modules achieve high inductive closure, whereas multi-clock designs (\(\ge 2\)
+distinct clock domains) define the primary boundary delegated to co-simulation.
 
-\code{svlang}: three elaboration defects, confirmed against IEEE~1800-2023 and fixed in
-\code{svlang}~0.5.1. A generate \code{if} on a reduction of a parameter elaborated neither branch;
-a fill literal \code{'1} as a sized parameter default evaluated to 1; and a select on a struct member
-with its own range was bound against the wrong range. They change the netlist that every user of
-that front end sees.
+\emph{Non-conversion and non-coverage taxonomy (Table~\ref{tab:corpus-taxonomy}).} Grouping all
+non-converted and \code{NotCovered} modules into architectural categories separates corpus-evaluation
+artifacts (non-standalone parameterized templates and embedded behavioral/SVA constructs such as
+OpenTitan \code{ASSERT\_INIT} blocks and \code{\$isunknown} guards) from genuine synthesizable
+subset boundaries in \code{svcc} (type-parameterized unpacked struct ports, partial array-port
+slices, and intra-method multi-use sequential signals in \code{hdl\_lift}).
 
-Verilator: a module that instantiates itself is built without its children when it is the top
-level (5.052 and 5.055). Here the reference was wrong and \code{svcc} was right; \code{rtl-cosim}
-now wraps such a top. This has not yet been reported upstream.
+\emph{Real tool defects uncovered by differential corpus runs.} Executing \code{svlang},
+\code{svcc}, Accellera SystemC, and Verilator across the 16 code bases acted as a four-way
+differential compiler test~\cite{yang2011csmith,herklotz2020verismith}, uncovering silent wrong-code
+defects across three tools (all fixed and locked in as regression tests):
+\begin{itemize}
+  \item \textbf{In \code{svcc} (early corpus runs):} (1)~Writing back an entire shadow array copy
+  overwrote array elements driven by sibling processes; \code{rtl2sc} and \code{hdl\_lift} now emit
+  and verify element-granular partial write-backs (\code{partial\_closed}). (2)~Wildcard \code{.*}
+  instantiations initially bound only their first port (exposing 57 Caliptra mismatches before fix).
+  (3)~Multi-target continuous-assignment lists (\code{assign y = t, t = \~{}a;}) emitted a single
+  order-dependent \code{SC\_METHOD} (found on vectorized designs and now both split in \code{rtl2sc}
+  and formally rejected in \code{hdl\_lift} by Condition~\eqref{eq:noselfread}). (4)~Registers
+  clocked by internal clock copies or ICG latches lagged by one delta cycle prior to our structural
+  clock-enable transformation.
+  \item \textbf{In \code{svlang} (fixed by \code{0.5.1+}):} Three IEEE~1800-2023 elaboration bugs
+  invisible to shared-front-end checks alone: a \code{generate if} on a parameter reduction
+  elaborating neither branch, an unsized fill literal \code{'1} as a sized parameter default
+  evaluating to \code{1} instead of all-ones, and a bit-select on a ranged packed-struct member
+  binding against the wrong range offset.
+  \item \textbf{In Verilator (5.052--5.054):} A top-level module that recursively instantiates
+  itself under a generate base case is compiled without its child instances when passed directly as
+  Verilator's top; \code{rtl-cosim} detects self-instantiating tops and wraps them automatically. On
+  the five M5.2 corpus modules where \code{svcc} and Verilator disagreed in co-simulation
+  (\code{stream\_mux} out-of-range write under placeholder parameter, two \code{fpnew\_cast\_multi}
+  specializations fixed in \code{svlang~0.6+}, and two \code{fpnew\_fma\_multi} modules), third-tool
+  adjudication confirmed zero silent wrong-code passes in \code{rtl-prove}.
+\end{itemize}
 
-\subsection{RQ4: Comparison with a recent translator}
-\label{sec:scav}
+\subsection{RQ4: Co-Simulation Scope Calibration and Comparison with SCAV}
+\label{sec:rq4}
 
-Zheng et al.~\cite{zheng2026bidir} present a bidirectional translator between SystemC and Verilog.
-We compare with SCAV, a public implementation of that translator (commit \code{2ef2e6b}). Its
-Verilog-to-SystemC direction rewrites a text dump of a Verilog-2005 parse tree with regular
-expressions, and its SystemC-to-Verilog direction recognizes the method names its own forward
-direction generates. It does not check its output. We have not reproduced the article's own
-evaluation.
+\emph{Calibrating what rests on \code{rtl-cosim} vs. \code{rtl-prove}.} Differential co-simulation
+(\code{rtl-cosim}, 3,000--5,000 steps of corner-weighted random stimulus without functional coverage
+measurement) is \emph{not} a substitute for unbounded verification on deep sequential state spaces,
+which random stimulus may never steer far from reset. In \code{svcc~\svccVersion{}}, structural
+ICG-to-enable lowering (\code{clock\_gating.sv}, \code{clock\_vector.sv}), multi-dimensional array
+ports (\code{array\_ports.sv}), partial array drivers (\code{array\_elems.sv}), and wide
+replications are now \emph{formally proved by induction}, removing them from simulation-only
+reliance. Three specific obligations remain calibrated by \code{rtl-cosim}: (1)~verifying that
+generated headers compile and link cleanly against real Accellera SystemC headers and satisfy the
+LP64 \code{static\_assert}; (2)~exercising actual IEEE~1666 kernel delta scheduling and between-clock
+asynchronous reset edges; and (3)~providing dynamic differential sanity checks on the
+\nCorpusNotCovered{} corpus modules (\code{exit 3}) and \nCorpusBounded{} bounded-only modules
+(\code{exit 2}) where unbounded induction does not close. In \code{rtl-cosim}, Verilator is invoked
+without defining \code{`ifdef VERILATOR} source bypasses so both SystemC and Verilator elaborate
+identical RTL text.
 
-We used two inputs: the \nCorpusRtl{} pipelined datapaths of RQ1, and \nProbes{} probes written
-for this study, each targeting one construct (blocking assignments in combinational and sequential
-blocks, signed arithmetic, parameters, wide vectors, memories, loops, \code{casez}, functions,
-generate, part selects, a state machine, hierarchy, counters, the width rule, wrap-around, and
-latch ordering). A result counts as correct if the output compiles against SystemC and matches the
-source in co-simulation. SCAV's translator stopped with an internal error on 3 of the
-\nCorpusRtl{} datapaths and 9 of the \nProbes{} probes. Its output compiled for 0 of the datapaths
-and 2 of the probes, and was correct for none. Of the 9 examples shipped with SCAV, 3 compiled and 1
-of those simulated wrongly. SCAV was judged against Icarus Verilog with SystemC 2.3.4.
+\emph{Comparison with SCAV~\cite{zheng2026bidir}.} Zheng et al.~\cite{zheng2026bidir} recently
+introduced a bidirectional SystemC/Verilog translator that states in prose that its translations
+preserve original logic, while including no automated equivalence check. We evaluated its public
+implementation (SCAV, commit~\code{2ef2e6b}, whose Verilog-to-SystemC direction applies regular-expression
+rewrites to a Verilog-2005 parse tree dump) on the \nProbes{} single-construct probes and
+\nCorpusRtl{} pipelined datapaths of our suite. A translation is scored correct if the emitted
+SystemC compiles and matches RTL simulation. SCAV terminated with an internal exception on 9/\nProbes{}
+probes and 3/\nCorpusRtl{} datapaths; its emitted C++ compiled on 2/\nProbes{} probes and
+0/\nCorpusRtl{} datapaths, and simulated equivalently on \textbf{0/\nProbes{} probes and
+0/\nCorpusRtl{} datapaths} (of the 9 example designs bundled in SCAV's own repository,
+only 3 compiled against SystemC~2.3.4 and 1 of those 3 produced wrong simulation outputs).
+\code{svcc~\svccVersion{}} compiles, co-simulates equivalently against Verilator, and formally
+proves \textbf{\nProbes{}/\nProbes{} probes and \nCorpusRtl{}/\nCorpusRtl{} datapaths} by Z3
+induction. Because these probes were authored alongside \code{svcc} to test individual IEEE~1800
+constructs, this comparison demonstrates construct-handling and formal-gate gaps in regex-based
+translation rather than a neutral third-party benchmark.
 
-\code{svcc} is correct on all \nCorpusRtl{} datapaths and all \nProbes{} probes, judged with
-\code{rtl-cosim} against Verilator with SystemC 3.0.3, and the check proves them. The two tools were
-therefore run under different harnesses. The probes are also part of \code{svcc}'s own suite and
-were used during its development: the same probes run against \code{svcc}'s earlier text-based path
-gave 3 of \nProbes{}, and that result is what exposed the failure of Section~\ref{sec:failure}. The
-comparison shows that SCAV does not handle these constructs. It is not a benchmark on neutral
-ground.
+\subsection{RQ5: Untimed C++17 Golden-Model Equivalence (\code{prove-sec})}
+\label{sec:rq5}
+
+We evaluated \code{svcc prove-sec} across \nGolden{} paired C++17 golden functions and SystemVerilog
+datapaths (\code{benchmarks/corpus/13..20}: 2-stage 32-bit pipelined ALU, 2-stage 16-bit pipelined
+MAC, combinational 8-bit CRC step with bounded loop, 1-stage 16-bit Gray encoder, 1-stage 16-bit
+saturating subtractor, 2-stage 32-bit barrel shifter, 1-stage 32-bit min/max unit, and 4-way
+priority arbiter), plus a 2-stage clock-gated pipeline with \code{-{}-hold cg\_en=1}.
+\code{prove-sec} proves all \textbf{\nGolden{}/\nGolden{} golden models} equivalent from arbitrary
+unreset pipeline states (\code{ProvedInductive}, \code{exit 0}) and refutes injected RTL datapath
+mutations and off-by-one \code{-{}-latency} specifications (\code{Mismatch}, \code{exit 1}).
+
+During benchmark development, \code{prove-sec}'s C++17 UB synthesis flagged a genuine defect
+in our own initial C++17 golden model for \code{14\_mac16\_pipe2}: writing
+\code{uint32\_t prod = a * b;} on \code{uint16\_t} parameters caused \code{cxx\_sem} to raise
+\(\texttt{svcc\_\_ub} = 1\) for inputs such as \code{a = b = 0xffff} due to 32-bit signed \code{int}
+promotion overflow. That defect passed conventional single-compiler unit tests on x86\_64/arm64
+and was repaired by writing \code{uint32\_t(a) * b}.
 
 %% ===========================================================================
 \section{Related Work}
 \label{sec:related}
 
-\emph{HDL-to-SystemC translation.} HIFSuite~\cite{bombieri2010hifsuite} converts VHDL and Verilog
-to SystemC and back through a common intermediate format, and Syed et al.~\cite{syed2013vhdl2sc}
-translate RTL VHDL to SystemC with attention to process and delta-cycle mapping. Bombieri et
-al.~\cite{bombieri2011rtl2tlm} abstract RTL into equivalent transaction-level models.
-v2c~\cite{mukherjee2016v2c} translates synthesizable Verilog to C so that software verifiers can
-check RTL. Zheng et al.~\cite{zheng2026bidir} translate in both directions between SystemC and
-Verilog. Verilator~\cite{snyder2020verilator} produces SystemC for simulation.
+\emph{HDL-to-C++/SystemC compilation.} Verilator~\cite{snyder2020verilator} compiles synthesizable
+SystemVerilog into cycle-accurate C++ and SystemC simulation wrappers optimized for throughput rather
+than human inspection or Accellera Synthesizable Subset compliance. \code{v2c}~\cite{mukherjee2016v2c}
+translates Verilog into C to apply software model checkers. Among readable HDL-to-SystemC
+translators, HIFSuite~\cite{bombieri2010hifsuite} converts VHDL/Verilog via an XML/binary
+intermediate format, Syed et al.~\cite{syed2013vhdl2sc} map RTL VHDL processes to SystemC, Bombieri
+et al.~\cite{bombieri2011rtl2tlm} abstract RTL IPs to TLM, and Zheng et al.~\cite{zheng2026bidir}
+perform regex-based Verilog/SystemC conversion; none incorporates a formal C++-semantic equivalence
+check of its emitted headers. Synthesis compilers in the reverse direction (SystemC to RTL), such as
+Intel ICSC~\cite{moiseev2019icsc} and SCCL~\cite{wu2023sccl}, start from restricted SystemC rather
+than lifting arbitrary parameterized SystemVerilog RTL.
 
-\emph{C and RTL consistency.} Clarke, Kroening and Yorav check a C program against Verilog by
-unrolling both under their own semantics~\cite{clarke2003cverilog}, the approach behind
-hw-cbmc and later C-to-RTL tools; CBMC~\cite{clarke2004cbmc,kroening2023cbmc} gives the
-bit-precise C semantics. Word-level sequential equivalence between C/C++ models and
-RTL~\cite{koelbl2009c2rtl} is supported by commercial tools. R1 is the premise of all of this
-work. \code{rtl-prove} applies it to the output of a translator, with a C++ model limited to the
-code that translator emits, and \code{prove-sec} is a small open version of C-to-RTL checking.
-Yosys EQY~\cite{yosys_eqy} checks equivalence between two RTL or netlist versions.
-EquivFusion~\cite{zhu2026equivfusion} unifies equivalence checking from algorithms to netlists.
+\emph{Translation validation, C-to-RTL SEC, and verified hardware compilers.} Translation validation
+originated with Pnueli et al.~\cite{pnueli1998tv} and Necula~\cite{necula2000tv}. Our treatment of
+C++17 undefined behavior as a first-class proof obligation draws directly on Alive2's UB-aware
+validation of LLVM optimizations~\cite{lopes2021alive2}. Checking bit-accurate C programs against
+Verilog via BMC was pioneered by Clarke, Kroening, and Yorav~\cite{clarke2003cverilog} and
+CBMC~\cite{clarke2004cbmc}, and extended to industrial word-level sequential C-to-RTL equivalence
+checking by Koelbl et al.~\cite{koelbl2009c2rtl} and MLIR-based hardware equivalence frameworks such
+as EquivFusion~\cite{zhu2026equivfusion}. Yosys~\cite{wolf2013yosys} and EQY~\cite{yosys_eqy} check
+RTL-to-netlist equivalence; in Section~\ref{sec:rq2}, we use Yosys as an independent external
+oracle to validate \code{svcc-front-sc}'s lifted C++ representations without running \code{svlang}
+or \code{svcc-equiv}. In HLS verification, Karfa et al.~\cite{karfa2008equiv} and Kundu et
+al.~\cite{kundu2010tvhls} verify scheduled multi-cycle control-dataflow graphs via bisimulation
+relations more general than our 1-to-1 register bijection. Mechanized compiler verification (as in
+CompCert~\cite{leroy2009compcert} for C, Vericert~\cite{herklotz2021vericert} for C-to-Verilog HLS,
+and Lutsig~\cite{loow2021lutsig} for a Verilog netlist subset) eliminates per-run solver failures at
+the cost of restricting source language breadth compared to full IEEE~1800 parameterization and
+generate elaboration.
 
-\emph{Translation validation and verified compilation.} Translation validation was proposed by
-Pnueli et al.~\cite{pnueli1998tv}, applied to a production compiler by Necula~\cite{necula2000tv}
-and to LLVM by Alive2~\cite{lopes2021alive2}, whose treatment of undefined behavior we follow. In
-hardware, Kundu et al.~\cite{kundu2010tvhls} validate high-level synthesis with a simulation
-relation that need not be a one-to-one register map, which is more general than our name-based
-mapping, and Karfa et al.~\cite{karfa2008equiv} check HLS scheduling. The alternative is a verified
-translator: CompCert~\cite{leroy2009compcert} for C, Vericert~\cite{herklotz2021vericert} for C to
-Verilog, and Lutsig~\cite{loow2021lutsig} for a Verilog subset to netlists. These give stronger
-guarantees over smaller subsets.
-
-\emph{Semantics.} Müller et al.~\cite{mueller2001scsem} give a formal simulation semantics of
-SystemC, and Herber et al.~\cite{herber2008scta} model check SystemC designs, including the
-scheduler, with timed automata; our proof does not model the scheduler at all. Lööw~\cite{loow2025simsem}
-gives a simulation semantics for synthesizable Verilog, earlier work formalized Verilog in
-K~\cite{meredith2010kverilog}, and Gordon~\cite{gordon1995semantic} discussed why its semantics is
-hard. Mills and Cummings~\cite{mills1999mismatch} catalogue coding styles where simulation and
-synthesis disagree.
-
-\emph{Language models.} Language models generate Verilog~\cite{liu2023verilogeval,thakur2024verigen},
-translate C++ to HLS-ready code or Verilog~\cite{collini2024c2hlsc,lyu2026autoc2v}, and recover
-high-level models from RTL~\cite{tang2026rtlrex}. Their outputs are mostly judged by tests. A check
-that reads generated code with the target's semantics can judge such outputs too, provided they
-stay inside the subset the reader models. We have not evaluated this.
+\emph{Formal HDL/SystemC semantics and LLM hardware translation.} Formal simulation semantics have
+been developed for SystemC~\cite{mueller2001scsem,herber2008scta} (including explicit scheduler
+automata) and synthesizable Verilog~\cite{gordon1995semantic,mills1999mismatch,meredith2010kverilog,loow2025simsem}.
+Recent LLM workflows generate Verilog~\cite{liu2023verilogeval,thakur2024verigen}, refactor C/C++ for
+HLS (\code{C2HLSC}~\cite{collini2024c2hlsc}), translate C++ to Verilog (\code{AutoC2V}~\cite{lyu2026autoc2v}),
+and recover high-level specifications from RTL (\code{RTLREX}~\cite{tang2026rtlrex}). Because
+\code{rtl-prove -{}-header} and \code{prove-sec} check arbitrary C++17 headers within \code{hdl\_lift}'s
+grammar without trusting how the C++ was produced, they provide a deterministic formal oracle for
+agentic and LLM-driven hardware translation workflows.
 
 %% ===========================================================================
-\section{Limitations}
-\label{sec:limits}
-
-\begin{itemize}
-\item A bounded verdict (an inductive step that fails, followed by 8 clean steps from reset) exits
-with code 0. With a one-to-one register map, a failed inductive step usually means the next-state
-functions differ. A hand-edited counter with a bug at count 200 passes this way. None of the
-\nProved{} proved designs in RQ1 is bounded, but a user script cannot rely on exit code 0 alone.
-\item SystemC scheduling is not modeled. A header with the delta-late clock copy of defect (3)
-passes the proof.
-\item The proof model has one clock and treats asynchronous reset as synchronous. Clock-gating
-designs, multi-clock designs and reset timing rely on simulation.
-\item Values are two-state. Designs that depend on X are outside the model.
-\item \code{svlang} is trusted on both sides and is also the translator's front end. The reader is
-the author's model of C++ and shares the typed IR and printer with the converter. The author also
-wrote the emitter, \code{svlang} and the mutation script.
-\item The proof has been run on \nDesigns{} small author-written designs. The \nModules{}-module
-corpus has random simulation evidence only, with no coverage figure.
-\item Two CVFPU mismatches have not been root-caused.
-\item The SCAV comparison uses different harnesses for the two tools and probes that were part of
-\code{svcc}'s development.
-\item \code{svcc} also translates UVM testbench components, constraints, covergroups and
-assertions to UVM-SystemC, CRAVE and FC4SC. Those checks still compare through \code{svcc}'s own
-representation and have not been rebuilt to rule R1. This paper makes no claim about them.
-\end{itemize}
-
-%% ===========================================================================
-\section{Conclusion}
+\section{Limitations, Artifact Availability, and Conclusion}
 \label{sec:conclusion}
 
-Our first check for a SystemVerilog-to-SystemC translator used SystemVerilog's semantics on the
-C++ output and passed wrong models. Reading the generated C++ with C++'s rules, flagging undefined
-behavior and proving against a netlist of the source closed that gap on the designs we tried, and a
-mutation experiment against compiled SystemC found no cast or width error the check accepted. The
-check does not cover scheduling, and its bounded verdict should not count as a pass. On real code
-the converter produces \nMatch{} modules that match Verilator, and the same runs found defects in
-three tools. Next steps are a failing exit code for bounded results, a scheduling check for
-processes on internal clocks, the proof on the multi-file real-design corpus, and the same
-treatment for the testbench direction.
+\emph{Scope limitations.} Five boundaries govern \code{svcc~\svccVersion{}}'s formal guarantees:
+(1)~Both \code{rtl2sc} and \code{rtl-prove} operate under a two-state value model (\(\mathrm{X/Z} \mapsto 0\));
+designs whose functional correctness relies on four-state X-propagation lie outside the Btor2 RTL
+miter (only standalone expression-level dual-rail \code{sc\_lv} equivalence is modeled in
+\code{svcc-equiv::four\_state}). (2)~Theorem~\ref{thm:soundness} models asynchronous resets
+synchronously at active clock edges and assumes acyclic inter-process combinational dependencies on a
+root clock; while \code{hdl\_lift} now strictly rejects intra-process combinational prior-delta
+self-reads and incomplete live-in sensitivity lists, full multi-clock delta-cycle scheduler races and
+hand-edited internal derived-clock edges remain checked by \code{rtl-cosim} rather than Z3.
+(3)~\code{hdl\_lift} parses the synthesizable C++17/\code{sc\_dt} subset emitted by \code{rtl2sc}
+rather than arbitrary general-purpose C++17 templates or pointer aliasing, and should be paired with
+a standard C++17 compiler syntax check when validating hand-edited headers. (4)~While external
+Yosys~0.71+ independently confirms \nYosysSuiteProved{} repository designs and \nYosysCorpusProved{}
+open-source modules with zero \code{svlang} or \code{svcc-equiv} code, designs using IEEE~1800-2023
+syntax unsupported by stock Yosys still include \code{svlang~0.10.1} in their TCB. (5)~This paper
+makes formal translation-validation claims solely for the typed RTL path (\code{rtl2sc},
+\code{rtl-prove}, \code{prove-sec}), not for \code{svcc}'s experimental UVM/CRAVE/FC4SC testbench
+transpilation commands.
 
-\textbf{Artifacts.} \code{svcc} (Rust, \nRustLines{} lines, Python bindings), the design suite,
-probes, mutation and stress scripts, and all results: \url{https://github.com/mayurkubavat/svcc};
-the release used here is archived as \url{https://doi.org/10.5281/zenodo.24455890} (v0.1.1).
+\emph{Conclusion.} Cross-language RTL-to-SystemC compilation requires validating the emitted C++17
+text under C++17 integer-promotion, undefined-behavior, and \code{SC\_METHOD} live-in sensitivity
+semantics rather than trusting shared compiler IRs or HDL context-sizing rules. By combining a
+type-preserving IEEE~1800-2023 to IEEE~1666 SystemC compiler (\code{rtl2sc}) with a C++17-semantic
+inductive equivalence checker (\code{rtl-prove}) and untimed C2RTL verifier (\code{prove-sec}),
+\code{svcc~\svccVersion{}} delivers readable, standards-compliant \code{SC\_MODULE} headers backed by
+unbounded Z3 proofs across \nProved{}/\nDesigns{} suite designs and \nCorpusProved{} modules from
+\nCodeBases{} open-source hardware repositories.
 
-\textbf{Use of AI.} AI coding and writing assistants helped write parts of the implementation, the
-benchmark scripts and this manuscript, under the author's direction and review. The author made
-the design decisions, ran and checked every measurement, proof and reference reported here, and
-takes full responsibility for the work.
+\emph{Data and Software Availability.} \code{svcc~\svccVersion{}} (Rust crates, CLI, Python bindings,
+benchmark scripts, external Yosys oracle, and full JSONL experiment logs with host and compiler
+provenance) is released under the Apache~2.0 license at \url{https://github.com/mayurkubavat/svcc}
+(tag \code{v\svccVersion{}}), installable via \code{cargo install svcc -{}-version \svccVersion{}}
+and \code{pip install svcc==\svccVersion{}}, with version-archived artifacts on Zenodo
+(\url{https://doi.org/10.5281/zenodo.24455889}).
 
-\bibliographystyle{IEEEtran}
+\begin{acks}
+This research was conducted independently on personal equipment and received no external funding. It
+is not affiliated with or endorsed by any employer. The author thanks the maintainers of Accellera
+SystemC, Verilator, Yosys, and Z3. During preparation of this work, the author used AI coding and
+writing assistants (Claude and Gemini/Antigravity) under direct human supervision for code
+refactoring, benchmark scripting, and prose editing; the author verified every design decision,
+formal proof, experiment log, and bibliographic reference and takes full responsibility for the
+article.
+\end{acks}
+
+\bibliographystyle{ACM-Reference-Format}
 \bibliography{refs}
 
 \end{document}

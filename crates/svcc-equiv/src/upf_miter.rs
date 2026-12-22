@@ -131,6 +131,7 @@ pub fn prove_isolation_non_interference(
 
     let mut state_a = BTreeMap::new();
     let mut state_b = BTreeMap::new();
+    let mut always_on_states: Vec<(u32, String)> = Vec::new();
     let mut watch = Vec::new();
 
     for (id, sort, name) in m.states() {
@@ -150,6 +151,13 @@ pub fn prove_isolation_non_interference(
             let _ = writeln!(smt, "(declare-const {sh} {})", sort.smt());
             state_a.insert(id, sh.clone());
             state_b.insert(id, sh);
+            let is_internal_helper = key.starts_with("upf__")
+                || key.contains("svcc__ub")
+                || key.contains("clock_phase")
+                || key.contains("svlang_wave_");
+            if !is_internal_helper {
+                always_on_states.push((id, key));
+            }
         }
     }
 
@@ -207,35 +215,86 @@ pub fn prove_isolation_non_interference(
     })?;
     let _ = writeln!(smt, "(assert (= {} #b1))", sa.r(cond_r, 0)?);
     let _ = writeln!(smt, "(assert (= {} #b1))", sb.r(cond_r, 0)?);
+    let vacuity_smt = format!("{smt}(check-sat)\n");
 
     let mut diffs = Vec::new();
+    let mut matched_outputs = 0usize;
     for out_p in checked_outputs {
         let Some(r) = m.output_ref(out_p) else {
             continue;
         };
+        matched_outputs += 1;
         let ta = sa.r(r, 0)?;
         let tb = sb.r(r, 0)?;
         diffs.push(format!("(distinct {ta} {tb})"));
         watch.push((format!("copyA out {out_p}"), ta));
         watch.push((format!("copyB out {out_p}"), tb));
     }
-    if diffs.is_empty() {
-        smt.push_str("(assert false)\n");
-    } else {
-        let _ = writeln!(smt, "(assert (or {}))", diffs.join(" "));
+    // Inductive 1-step state non-interference: also compare the next-state expression of every
+    // always-on (non-gated) register so unisolated signals captured into an always-on FF at
+    // step 0 (and only observable at a top-level output on cycle 1+) cannot escape detection.
+    for (id, key) in &always_on_states {
+        let Some(&next_r) = m.next.get(id) else {
+            continue;
+        };
+        let ta = sa.r(next_r, 0)?;
+        let tb = sb.r(next_r, 0)?;
+        diffs.push(format!("(distinct {ta} {tb})"));
+        watch.push((format!("copyA next {key}"), ta));
+        watch.push((format!("copyB next {key}"), tb));
     }
+    if diffs.is_empty() {
+        return Ok(IsolationNonInterferenceReport {
+            domain: domain.to_string(),
+            verdict: UpfCheckVerdict::Inconclusive,
+            outputs_checked: 0,
+            solver_time_us: 0,
+            smtlib2_bytes: smt.len(),
+            witness: vec![
+                "no comparable functional outputs or always-on state transitions found".into(),
+            ],
+        });
+    }
+    let _ = writeln!(smt, "(assert (or {}))", diffs.join(" "));
     smt.push_str("(check-sat)\n");
 
-    let (v, cex, us, bytes) = solve(&Query { smt, watch });
+    let (v, mut cex, mut us, bytes) = solve(&Query {
+        smt,
+        watch,
+        vacuity_smt: None,
+    });
     let verdict = match v {
-        SmtVerdict::EquivalentUnsat => UpfCheckVerdict::ProvedUnsat,
+        SmtVerdict::EquivalentUnsat => {
+            // Non-vacuity check: verify `upf__off_isolated_<D> == 1` is actually satisfiable.
+            let (vv, _, vus, _) = solve(&Query {
+                smt: vacuity_smt,
+                watch: Vec::new(),
+                vacuity_smt: None,
+            });
+            us += vus;
+            match vv {
+                SmtVerdict::CounterexampleSat => UpfCheckVerdict::ProvedUnsat,
+                SmtVerdict::EquivalentUnsat => {
+                    cex.push(format!(
+                        "vacuous: condition '{condition_output}' == 1 is unsatisfiable"
+                    ));
+                    UpfCheckVerdict::Inconclusive
+                }
+                SmtVerdict::SolverUnavailable => {
+                    cex.push(format!(
+                        "vacuity check on '{condition_output}' == 1: solver gave no answer"
+                    ));
+                    UpfCheckVerdict::Inconclusive
+                }
+            }
+        }
         SmtVerdict::CounterexampleSat => UpfCheckVerdict::CounterexampleSat,
         SmtVerdict::SolverUnavailable => UpfCheckVerdict::Inconclusive,
     };
     Ok(IsolationNonInterferenceReport {
         domain: domain.to_string(),
         verdict,
-        outputs_checked: checked_outputs.len(),
+        outputs_checked: matched_outputs,
         solver_time_us: us,
         smtlib2_bytes: bytes,
         witness: cex,
@@ -335,7 +394,11 @@ pub fn prove_retention_roundtrip(
     let _ = writeln!(smt, "(assert (distinct {post_sym} {init_sym}))");
     smt.push_str("(check-sat)\n");
 
-    let (v, cex, us, bytes) = solve(&Query { smt, watch });
+    let (v, cex, us, bytes) = solve(&Query {
+        smt,
+        watch,
+        vacuity_smt: None,
+    });
     let verdict = match v {
         SmtVerdict::EquivalentUnsat => UpfCheckVerdict::ProvedUnsat,
         SmtVerdict::CounterexampleSat => UpfCheckVerdict::CounterexampleSat,
@@ -406,7 +469,11 @@ pub fn prove_upf_protocol_bmc(
     let _ = writeln!(smt, "(assert (or {}))", bad_terms.join(" "));
     smt.push_str("(check-sat)\n");
 
-    let (v, cex, us, bytes) = solve(&Query { smt, watch });
+    let (v, cex, us, bytes) = solve(&Query {
+        smt,
+        watch,
+        vacuity_smt: None,
+    });
     let verdict = match v {
         SmtVerdict::EquivalentUnsat => UpfCheckVerdict::ProvedUnsat,
         SmtVerdict::CounterexampleSat => UpfCheckVerdict::CounterexampleSat,

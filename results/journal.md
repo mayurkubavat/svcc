@@ -373,3 +373,22 @@ Chronological log of verified compiler builds, Z3 equivalence proofs, and latenc
   - `sram_ctrl_d07_before_ms`: `112200`
 - **Notes**: Concrete Btor2 pre-falsifier caught sram_ctrl D07 parity drift on trace 4 at step 5 in 170.2 ms (vs 112.2 s monolithic Z3); rtl-prove --json emits pure stdout JSON; rtl2sc --verilator-bridge emits companion <top>_vbridge SC_MODULE.
 
+## [2026-12-17T17:35:03+00:00] `M7.1-v0.3.2-corpus-and-yosys-oracle` — svcc v0.3.2 16-repo stratified rtl-prove rerun & external Yosys 0.71+ independent oracle
+- **Commit**: `9994553` (`Darwin-arm64`, `rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew)`)
+- **Command**: `python3 benchmarks/rtl_stress/run_stress.py --census-tool ../svlang/tools/quality --corpus tmp/rtl-census --stage compile-prove --jobs 14 --timeout 60 --prove-timeout 30 --out benchmarks/results/rtl_prove_corpus_v032.jsonl && python3 benchmarks/formal_gate/yosys_oracle.py --census-tool ../svlang/tools/quality --corpus tmp/rtl-census --prove-jsonl benchmarks/results/rtl_prove_corpus_v032.jsonl --jobs 14 --timeout 15 --out benchmarks/results/yosys_independent_oracle.json`
+- **Measured Metrics**:
+  - `bounded_only`: `93`
+  - `compile_errors`: `0`
+  - `converted_and_compiled`: `1197`
+  - `corpus_modules`: `2184`
+  - `crashes`: `0`
+  - `fail_or_timeout`: `67`
+  - `not_covered`: `345`
+  - `proved_inductive`: `692`
+  - `repo_suite_proved`: `50/50`
+  - `valid_standalone_tops`: `1573`
+  - `yosys_corpus_proved`: `205`
+  - `yosys_suite_proved`: `37`
+  - `yosys_unsound_counterexamples`: `0`
+- **Notes**: Live-in combinational self-read and sensitivity enforcement active; 0 crashes, 0 C++ compile errors, 0 unsoundness discrepancies against external Yosys 0.71+.
+

@@ -84,10 +84,9 @@ impl LrmEdition {
     /// Returns whether support for this edition was compiled into the binary via Cargo features.
     pub const fn is_compiled_in(self) -> bool {
         match self {
-            Self::V1364_1995
-            | Self::V1364_2001
-            | Self::V1364_2001NoConfig
-            | Self::V1364_2005 => cfg!(feature = "edition-1364"),
+            Self::V1364_1995 | Self::V1364_2001 | Self::V1364_2001NoConfig | Self::V1364_2005 => {
+                cfg!(feature = "edition-1364")
+            }
             Self::Sv2005 => cfg!(feature = "edition-2005"),
             Self::Sv2009 => cfg!(feature = "edition-2009"),
             Self::Sv2012 => cfg!(feature = "edition-2012"),
@@ -109,10 +108,9 @@ impl LrmEdition {
     /// Returns the Cargo feature flag name controlling compile-time availability, if any.
     pub const fn cargo_feature(self) -> Option<&'static str> {
         match self {
-            Self::V1364_1995
-            | Self::V1364_2001
-            | Self::V1364_2001NoConfig
-            | Self::V1364_2005 => Some("edition-1364"),
+            Self::V1364_1995 | Self::V1364_2001 | Self::V1364_2001NoConfig | Self::V1364_2005 => {
+                Some("edition-1364")
+            }
             Self::Sv2005 => Some("edition-2005"),
             Self::Sv2009 => Some("edition-2009"),
             Self::Sv2012 => Some("edition-2012"),
@@ -1032,9 +1030,9 @@ impl EditionPolicy {
 fn edition_disabled_reason(ed: LrmEdition) -> String {
     if !ed.is_compiled_in() {
         match ed.cargo_feature() {
-            Some(feat) => format!(
-                "retired at compile time (Cargo feature `{feat}` is not enabled)"
-            ),
+            Some(feat) => {
+                format!("retired at compile time (Cargo feature `{feat}` is not enabled)")
+            }
             None => "retired at compile time".to_string(),
         }
     } else {
@@ -1044,14 +1042,34 @@ fn edition_disabled_reason(ed: LrmEdition) -> String {
 
 fn gated_keyword_feature(ident: &str) -> Option<(LrmFeature, &'static str, &'static str)> {
     match ident {
-        "defparam" => Some((LrmFeature::SV2005_DEFPARAM, "SV2005_DEFPARAM", "§23.10.1 / Annex C.4.1")),
+        "defparam" => Some((
+            LrmFeature::SV2005_DEFPARAM,
+            "SV2005_DEFPARAM",
+            "§23.10.1 / Annex C.4.1",
+        )),
         "checker" => Some((LrmFeature::SV2009_CHECKER, "SV2009_CHECKER", "§17")),
         "let" => Some((LrmFeature::SV2009_LET, "SV2009_LET", "§11.12")),
-        "unique0" => Some((LrmFeature::SV2009_UNIQUE0, "SV2009_UNIQUE0", "§12.4.2 / §12.5.3")),
-        "implements" => Some((LrmFeature::SV2012_INTERFACE_CLASS, "SV2012_INTERFACE_CLASS", "§8.26")),
+        "unique0" => Some((
+            LrmFeature::SV2009_UNIQUE0,
+            "SV2009_UNIQUE0",
+            "§12.4.2 / §12.5.3",
+        )),
+        "implements" => Some((
+            LrmFeature::SV2012_INTERFACE_CLASS,
+            "SV2012_INTERFACE_CLASS",
+            "§8.26",
+        )),
         "nettype" => Some((LrmFeature::SV2012_NETTYPE, "SV2012_NETTYPE", "§6.6.7")),
-        "interconnect" => Some((LrmFeature::SV2012_INTERCONNECT, "SV2012_INTERCONNECT", "§6.6.8")),
-        "soft" => Some((LrmFeature::SV2012_SOFT_CONSTRAINTS, "SV2012_SOFT_CONSTRAINTS", "§18.5.14")),
+        "interconnect" => Some((
+            LrmFeature::SV2012_INTERCONNECT,
+            "SV2012_INTERCONNECT",
+            "§6.6.8",
+        )),
+        "soft" => Some((
+            LrmFeature::SV2012_SOFT_CONSTRAINTS,
+            "SV2012_SOFT_CONSTRAINTS",
+            "§18.5.14",
+        )),
         _ => None,
     }
 }
@@ -1133,7 +1151,10 @@ mod tests {
                 );
             }
             for &kw in group {
-                assert!(seen.insert(kw), "duplicate keyword across delta groups: {kw}");
+                assert!(
+                    seen.insert(kw),
+                    "duplicate keyword across delta groups: {kw}"
+                );
             }
         }
 
@@ -1165,11 +1186,26 @@ mod tests {
         assert!(all.is_edition_enabled(LrmEdition::Sv2023));
 
         // Compile-time Cargo feature gates match `is_compiled_in()` and `is_edition_enabled()`.
-        assert_eq!(all.is_edition_enabled(LrmEdition::V1364_1995), cfg!(feature = "edition-1364"));
-        assert_eq!(all.is_edition_enabled(LrmEdition::Sv2005), cfg!(feature = "edition-2005"));
-        assert_eq!(all.is_edition_enabled(LrmEdition::Sv2009), cfg!(feature = "edition-2009"));
-        assert_eq!(all.is_edition_enabled(LrmEdition::Sv2012), cfg!(feature = "edition-2012"));
-        assert_eq!(all.is_edition_enabled(LrmEdition::Sv2017), cfg!(feature = "edition-2017"));
+        assert_eq!(
+            all.is_edition_enabled(LrmEdition::V1364_1995),
+            cfg!(feature = "edition-1364")
+        );
+        assert_eq!(
+            all.is_edition_enabled(LrmEdition::Sv2005),
+            cfg!(feature = "edition-2005")
+        );
+        assert_eq!(
+            all.is_edition_enabled(LrmEdition::Sv2009),
+            cfg!(feature = "edition-2009")
+        );
+        assert_eq!(
+            all.is_edition_enabled(LrmEdition::Sv2012),
+            cfg!(feature = "edition-2012")
+        );
+        assert_eq!(
+            all.is_edition_enabled(LrmEdition::Sv2017),
+            cfg!(feature = "edition-2017")
+        );
 
         // Under `--no-default-features --features edition-2012,edition-2017`, pre-2012 editions
         // are retired at compile time even under `EditionPolicy::all()`.

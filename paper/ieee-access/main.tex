@@ -91,8 +91,8 @@ check RTL in simulation, and SystemC~\cite{ieee1666_2023} models run without a s
 Verilator~\cite{snyder2020verilator} turns RTL into fast C++, and with \code{-{}-sc} into a SystemC
 wrapper, but its output is a simulation engine. It is not meant to be read or edited. Readable models come
 from hand translation, from translators~\cite{bombieri2010hifsuite,syed2013vhdl2sc,zheng2026bidir}
-and from language models asked to translate between C++ and hardware
-languages~\cite{collini2024c2hlsc,lyu2026autoc2v}.
+and from language models asked to refactor C/C++ for high-level synthesis~\cite{collini2024c2hlsc}
+or translate C++ to Verilog~\cite{lyu2026autoc2v}.
 
 None of these sources is verified, and their errors produce no warning. SystemVerilog sizes an
 expression from its context. C++ promotes small integer types to \code{int} and converts SystemC's
@@ -222,7 +222,7 @@ y.write(sc_uint<8>(sc_uint<8>(a.read() + b.read()) >> 1U));
 
 \emph{Subset.} There is no standard synthesizable subset of SystemVerilog. We follow what
 synthesis tools accept~\cite{sutherland2014synth} and stay inside the Accellera synthesizable
-subset of SystemC~\cite{ieee1666_1_2016}. Supported constructs are continuous assignments,
+subset of SystemC~\cite{accellera2016synth}. Supported constructs are continuous assignments,
 \code{always\_comb}, \code{always\_ff} and \code{always\_latch}; blocking and nonblocking
 assignment; \code{if}, \code{case}, \code{casez}, \code{casex}, \code{case inside}, \code{for} and
 \code{while}; module and package functions; hierarchy with parameter overrides and \code{.*}

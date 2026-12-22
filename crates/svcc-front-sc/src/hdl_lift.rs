@@ -13,10 +13,12 @@
 //!   if the method never reads that signal; a method that does is rejected.
 //! - **Local copies.** `T v = s.read(); ...; s.write(v);` around a body that does not touch
 //!   `s` otherwise is the signal `s` assigned with blocking assignments (the same for a copy
-//!   of a whole `sc_vector`). Any other use of a copy is rejected.
-//! - **Sensitivity.** A level-sensitive method must be sensitive to every signal it reads
-//!   (directly or through the functions it calls) and must not be `dont_initialize()`d; an
-//!   edge-triggered one must be.
+//!   of a whole `sc_vector`). In a level-sensitive method, no bit or element written back to
+//!   `s` may be read before being overwritten on every control-flow path reaching that read.
+//!   Any other use of a copy is rejected.
+//! - **Sensitivity.** A level-sensitive method must be sensitive to every live-in signal or
+//!   array element it reads (directly or through the functions it calls) and must not be
+//!   `dont_initialize()`d; an edge-triggered one must be.
 //! - **Undefined behaviour.** Each module gets a 1-bit output [`UB_PORT`] that is 1 in a
 //!   step where one of its processes, functions or child modules executes an operation whose
 //!   result C++ or SystemC does not define. A proof must show it stays 0.
@@ -28,8 +30,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::cxx::{err, lex, Ast, CTy, Parser, SAst, Tok};
 use crate::cxx_sem::{conv, cty_ty, konst, or, reads, Body, FnSig, SigInfo, UB_LOCAL};
 use svcc_ir::hdl::{
-    Conn, Design, Dir, Edge, Expr, Function, Instance, LocalVar, LvBase, Lval, Module, Port,
-    ProcKind, Process, Signal, Stmt, Ty,
+    Conn, Design, Dir, Edge, Expr, Function, Instance, LocalVar, LvBase, LvSel, Lval, Module, Pat,
+    Port, ProcKind, Process, Signal, Stmt, Ty,
 };
 use svcc_ir::SvccError;
 
@@ -388,6 +390,9 @@ struct AliasCand {
     local: String,
     sig: String,
     array: bool,
+    /// `None` when the whole scalar or whole array is written back at method exit;
+    /// `Some(indices)` when only specific constant array indices are written back.
+    written_elems: Option<BTreeSet<u64>>,
 }
 
 /// Recognizes the copy-in statements at the top of a method and the matching copy-out
@@ -415,6 +420,7 @@ fn split_copies<'a>(
                     local: name.clone(),
                     sig: s.clone(),
                     array: false,
+                    written_elems: None,
                 });
                 lo += 1;
             }
@@ -455,6 +461,7 @@ fn split_copies<'a>(
                     local: name.clone(),
                     sig: s.clone(),
                     array: true,
+                    written_elems: None,
                 });
                 lo += 2;
             }
@@ -517,16 +524,21 @@ fn split_copies<'a>(
             }
         }
     }
-    for c in &cands {
+    for c in &mut cands {
         if !closed.contains(&c.local) {
-            let partial_ok = partial_closed.get(&c.local).is_some_and(|allowed| {
-                !allowed.is_empty() && all_local_writes_in_indices(&body[lo..hi], &c.local, allowed)
+            let partial_ok = partial_closed.get(&c.local).and_then(|allowed| {
+                (!allowed.is_empty()
+                    && all_local_writes_in_indices(&body[lo..hi], &c.local, allowed))
+                .then(|| allowed.clone())
             });
-            if !partial_ok {
-                return err(format!(
-                    "local '{}' copies signal '{}' but is not written back at the end of the method",
-                    c.local, c.sig
-                ));
+            match partial_ok {
+                Some(allowed) => c.written_elems = Some(allowed),
+                None => {
+                    return err(format!(
+                        "local '{}' copies signal '{}' but is not written back at the end of the method",
+                        c.local, c.sig
+                    ));
+                }
             }
         }
     }
@@ -862,23 +874,43 @@ fn lift_module(src: &ModSrc, known: &HashMap<String, PortMap>) -> Result<Module,
                 )));
             }
         }
-        let mut rd = BTreeSet::new();
-        reads(&stmts, &fn_reads, &mut rd);
-        let alias_names: BTreeSet<String> = aliases
-            .iter()
-            .filter_map(|a| sigs.get(&a.sig).map(|s| s.name.clone()))
-            .collect();
         if !seq {
-            // A blocking assignment stands for `.write` only if the method never reads
-            // the signal it writes.
+            // Forward must-kill analysis: determine every signal/element whose prior-delta value
+            // can reach a read before being overwritten on all paths into that read.
+            let sig_dims: HashMap<String, Option<u32>> =
+                sigs.values().map(|s| (s.name.clone(), s.dim)).collect();
+            let live_in = live_in_reads(&stmts, &fn_reads, &sig_dims);
+
+            // Any signal/element written by a level-sensitive method (directly via `.write` or
+            // via copy-out of a local alias) must never have its prior-delta value read live-in.
+            let mut written_targets: BTreeSet<(String, Option<u64>)> = BTreeSet::new();
             for w in &b.written {
-                let n = &sigs[w].name;
-                if rd.iter().any(|r| r.0 == *n) {
+                written_targets.insert((sigs[w].name.clone(), None));
+            }
+            for a in &aliases {
+                let sname = &sigs[&a.sig].name;
+                match &a.written_elems {
+                    None => {
+                        written_targets.insert((sname.clone(), None));
+                    }
+                    Some(idxs) => {
+                        for &k in idxs {
+                            written_targets.insert((sname.clone(), Some(k)));
+                        }
+                    }
+                }
+            }
+            for (rn, ridx) in &live_in {
+                let self_read = written_targets.iter().any(|(wn, widx)| {
+                    wn == rn && (widx.is_none() || ridx.is_none() || widx == ridx)
+                });
+                if self_read {
                     return Err(perr(format!(
-                        "level-sensitive method reads signal '{n}' that it also writes"
+                        "level-sensitive method reads prior value of signal '{rn}' that it also writes"
                     )));
                 }
             }
+
             let mut covered: BTreeSet<(String, Option<u64>)> = BTreeSet::new();
             for s in &sens {
                 match s {
@@ -891,10 +923,7 @@ fn lift_module(src: &ModSrc, known: &HashMap<String, PortMap>) -> Result<Module,
                     Sens::Edge(..) => {}
                 }
             }
-            for (n, idx) in &rd {
-                if alias_names.contains(n) {
-                    continue;
-                }
+            for (n, idx) in &live_in {
                 let ok = covered.contains(&(n.clone(), None))
                     || (idx.is_some() && covered.contains(&(n.clone(), *idx)));
                 if !ok {
@@ -1094,6 +1123,381 @@ fn count_decls(ss: &[SAst], name: &str) -> usize {
             _ => 0,
         })
         .sum()
+}
+
+#[derive(Clone, Debug)]
+struct KilledBits {
+    w: u32,
+    words: Vec<u64>,
+}
+
+impl KilledBits {
+    fn empty(w: u32) -> Self {
+        Self {
+            w,
+            words: vec![0; w.div_ceil(64) as usize],
+        }
+    }
+
+    fn kill_range(&mut self, lo: u32, len: u32) {
+        let end = lo.saturating_add(len).min(self.w);
+        for bit in lo..end {
+            self.words[(bit / 64) as usize] |= 1u64 << (bit % 64);
+        }
+    }
+
+    fn has_range(&self, lo: u32, len: u32) -> bool {
+        let end = lo.saturating_add(len).min(self.w);
+        for bit in lo..end {
+            if (self.words[(bit / 64) as usize] >> (bit % 64)) & 1 == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn has_all(&self) -> bool {
+        self.has_range(0, self.w)
+    }
+
+    fn intersect(&self, other: &Self) -> Self {
+        let w = self.w.min(other.w);
+        let n = w.div_ceil(64) as usize;
+        let words = (0..n).map(|i| self.words[i] & other.words[i]).collect();
+        Self { w, words }
+    }
+}
+
+#[derive(Clone, Default)]
+struct KillEnv {
+    scalars: BTreeMap<String, KilledBits>,
+    elems: BTreeMap<(String, u64), KilledBits>,
+}
+
+impl KillEnv {
+    fn intersect(&self, other: &Self) -> Self {
+        let mut scalars = BTreeMap::new();
+        for (k, a) in &self.scalars {
+            if let Some(b) = other.scalars.get(k) {
+                scalars.insert(k.clone(), a.intersect(b));
+            }
+        }
+        let mut elems = BTreeMap::new();
+        for (k, a) in &self.elems {
+            if let Some(b) = other.elems.get(k) {
+                elems.insert(k.clone(), a.intersect(b));
+            }
+        }
+        Self { scalars, elems }
+    }
+}
+
+/// Computes the set of signals/elements whose pre-method (prior-delta) value may be read before
+/// being overwritten on every control-flow path reaching that read.
+fn live_in_reads(
+    stmts: &[Stmt],
+    fn_reads: &BTreeMap<String, BTreeSet<(String, Option<u64>)>>,
+    sig_dims: &HashMap<String, Option<u32>>,
+) -> BTreeSet<(String, Option<u64>)> {
+    let mut env = KillEnv::default();
+    let mut out = BTreeSet::new();
+    live_in_stmts(stmts, &mut env, fn_reads, sig_dims, &mut out);
+    out
+}
+
+fn peel_cast(mut e: &Expr) -> &Expr {
+    while let Expr::Cast { arg, .. } = e {
+        e = arg;
+    }
+    e
+}
+
+fn live_in_expr(
+    e: &Expr,
+    env: &KillEnv,
+    fn_reads: &BTreeMap<String, BTreeSet<(String, Option<u64>)>>,
+    sig_dims: &HashMap<String, Option<u32>>,
+    out: &mut BTreeSet<(String, Option<u64>)>,
+) {
+    match e {
+        Expr::Const { .. } | Expr::Local { .. } => {}
+        Expr::Sig { name, .. } => {
+            if !env.scalars.get(name).is_some_and(KilledBits::has_all) {
+                out.insert((name.clone(), None));
+            }
+        }
+        Expr::Elem { name, idx, .. } => {
+            for ix in idx {
+                live_in_expr(ix, env, fn_reads, sig_dims, out);
+            }
+            if idx.len() == 1 {
+                if let Some(k) = idx[0].as_u64() {
+                    if !env
+                        .elems
+                        .get(&(name.clone(), k))
+                        .is_some_and(KilledBits::has_all)
+                    {
+                        out.insert((name.clone(), Some(k)));
+                    }
+                    return;
+                }
+            }
+            let all_killed = sig_dims.get(name).and_then(|d| *d).is_some_and(|dim| {
+                (0..dim as u64).all(|k| {
+                    env.elems
+                        .get(&(name.clone(), k))
+                        .is_some_and(KilledBits::has_all)
+                })
+            });
+            if !all_killed {
+                out.insert((name.clone(), None));
+            }
+        }
+        Expr::Slice {
+            base,
+            lo,
+            lo_dyn,
+            ty,
+        } => {
+            if let Some(d) = lo_dyn {
+                live_in_expr(d, env, fn_reads, sig_dims, out);
+            }
+            let const_lo = match lo_dyn {
+                None => Some(*lo),
+                Some(d) => d
+                    .as_u64()
+                    .and_then(|off| u32::try_from(off).ok()?.checked_add(*lo)),
+            };
+            if let Some(start) = const_lo {
+                match peel_cast(base) {
+                    Expr::Sig { name, .. } => {
+                        if !env
+                            .scalars
+                            .get(name)
+                            .is_some_and(|b| b.has_range(start, ty.w))
+                        {
+                            out.insert((name.clone(), None));
+                        }
+                        return;
+                    }
+                    Expr::Elem { name, idx, .. } => {
+                        for ix in idx {
+                            live_in_expr(ix, env, fn_reads, sig_dims, out);
+                        }
+                        if idx.len() == 1 {
+                            if let Some(k) = idx[0].as_u64() {
+                                if !env
+                                    .elems
+                                    .get(&(name.clone(), k))
+                                    .is_some_and(|b| b.has_range(start, ty.w))
+                                {
+                                    out.insert((name.clone(), Some(k)));
+                                }
+                                return;
+                            }
+                        }
+                        let all_killed = sig_dims.get(name).and_then(|d| *d).is_some_and(|dim| {
+                            (0..dim as u64).all(|k| {
+                                env.elems
+                                    .get(&(name.clone(), k))
+                                    .is_some_and(|b| b.has_range(start, ty.w))
+                            })
+                        });
+                        if !all_killed {
+                            out.insert((name.clone(), None));
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            live_in_expr(base, env, fn_reads, sig_dims, out);
+        }
+        Expr::Unary { arg, .. }
+        | Expr::Repl { arg, .. }
+        | Expr::Resize { arg, .. }
+        | Expr::Cast { arg, .. }
+        | Expr::CountOnes { arg, .. } => live_in_expr(arg, env, fn_reads, sig_dims, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            live_in_expr(lhs, env, fn_reads, sig_dims, out);
+            live_in_expr(rhs, env, fn_reads, sig_dims, out);
+        }
+        Expr::Cond {
+            cond,
+            then_e,
+            else_e,
+            ..
+        } => {
+            live_in_expr(cond, env, fn_reads, sig_dims, out);
+            live_in_expr(then_e, env, fn_reads, sig_dims, out);
+            live_in_expr(else_e, env, fn_reads, sig_dims, out);
+        }
+        Expr::Concat { parts, .. } => {
+            for p in parts {
+                live_in_expr(p, env, fn_reads, sig_dims, out);
+            }
+        }
+        Expr::Call { func, args, .. } => {
+            for a in args {
+                live_in_expr(a, env, fn_reads, sig_dims, out);
+            }
+            if let Some(r) = fn_reads.get(func) {
+                out.extend(r.iter().cloned());
+            }
+        }
+    }
+}
+
+fn case_is_exhaustive(sel_w: u32, arms: &[svcc_ir::hdl::CaseArm]) -> bool {
+    if sel_w > 12 {
+        return false;
+    }
+    let mask = (1u64 << sel_w) - 1;
+    let mut covered = BTreeSet::new();
+    for a in arms {
+        for p in &a.pats {
+            if let Pat::Const { value, care } = p {
+                let v = value.first().copied().unwrap_or(0) & mask;
+                let c = care.first().copied().unwrap_or(0) & mask;
+                if c == mask {
+                    covered.insert(v);
+                }
+            }
+        }
+    }
+    covered.len() == (1usize << sel_w)
+}
+
+fn live_in_stmts(
+    stmts: &[Stmt],
+    env: &mut KillEnv,
+    fn_reads: &BTreeMap<String, BTreeSet<(String, Option<u64>)>>,
+    sig_dims: &HashMap<String, Option<u32>>,
+    out: &mut BTreeSet<(String, Option<u64>)>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Assign {
+                lhs,
+                rhs,
+                nonblocking,
+            } => {
+                live_in_expr(rhs, env, fn_reads, sig_dims, out);
+                if let Some(sel) = &lhs.sel {
+                    if let Some(d) = &sel.lo_dyn {
+                        live_in_expr(d, env, fn_reads, sig_dims, out);
+                    }
+                }
+                if let LvBase::Elem { idx, .. } = &lhs.base {
+                    for ix in idx {
+                        live_in_expr(ix, env, fn_reads, sig_dims, out);
+                    }
+                }
+                if !*nonblocking {
+                    let bw = lhs.base.ty().w;
+                    let killed_range = match &lhs.sel {
+                        None => Some((0, bw)),
+                        Some(LvSel {
+                            lo,
+                            lo_dyn: None,
+                            w,
+                        }) => Some((*lo, *w)),
+                        Some(LvSel {
+                            lo,
+                            lo_dyn: Some(d),
+                            w,
+                        }) => d
+                            .as_u64()
+                            .and_then(|off| u32::try_from(off).ok()?.checked_add(*lo))
+                            .map(|start| (start, *w)),
+                    };
+                    if let Some((start, len)) = killed_range {
+                        match &lhs.base {
+                            LvBase::Sig { name, .. } => {
+                                env.scalars
+                                    .entry(name.clone())
+                                    .or_insert_with(|| KilledBits::empty(bw))
+                                    .kill_range(start, len);
+                            }
+                            LvBase::Elem { name, idx, .. } if idx.len() == 1 => {
+                                if let Some(k) = idx[0].as_u64() {
+                                    env.elems
+                                        .entry((name.clone(), k))
+                                        .or_insert_with(|| KilledBits::empty(bw))
+                                        .kill_range(start, len);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Stmt::If {
+                cond,
+                then_s,
+                else_s,
+            } => {
+                live_in_expr(cond, env, fn_reads, sig_dims, out);
+                let mut t_env = env.clone();
+                let mut e_env = env.clone();
+                live_in_stmts(then_s, &mut t_env, fn_reads, sig_dims, out);
+                live_in_stmts(else_s, &mut e_env, fn_reads, sig_dims, out);
+                *env = t_env.intersect(&e_env);
+            }
+            Stmt::Case { sel, arms, default } => {
+                live_in_expr(sel, env, fn_reads, sig_dims, out);
+                for a in arms {
+                    for p in &a.pats {
+                        match p {
+                            Pat::Expr(e) => live_in_expr(e, env, fn_reads, sig_dims, out),
+                            Pat::Range(lo, hi) => {
+                                live_in_expr(lo, env, fn_reads, sig_dims, out);
+                                live_in_expr(hi, env, fn_reads, sig_dims, out);
+                            }
+                            Pat::Const { .. } => {}
+                        }
+                    }
+                }
+                let mut merged: Option<KillEnv> = None;
+                for a in arms {
+                    let mut a_env = env.clone();
+                    live_in_stmts(&a.body, &mut a_env, fn_reads, sig_dims, out);
+                    merged = Some(match merged {
+                        None => a_env,
+                        Some(m) => m.intersect(&a_env),
+                    });
+                }
+                let def_body = default.as_deref().unwrap_or(&[]);
+                let has_nonempty_def = !def_body.is_empty();
+                let exhaustive = case_is_exhaustive(sel.ty().w, arms);
+                if has_nonempty_def || !exhaustive {
+                    let mut d_env = env.clone();
+                    live_in_stmts(def_body, &mut d_env, fn_reads, sig_dims, out);
+                    merged = Some(match merged {
+                        None => d_env,
+                        Some(m) => m.intersect(&d_env),
+                    });
+                }
+                if let Some(m) = merged {
+                    *env = m;
+                }
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                live_in_stmts(init, env, fn_reads, sig_dims, out);
+                let mut l_env = env.clone();
+                live_in_expr(cond, &l_env, fn_reads, sig_dims, out);
+                live_in_stmts(body, &mut l_env, fn_reads, sig_dims, out);
+                live_in_stmts(step, &mut l_env, fn_reads, sig_dims, out);
+            }
+            Stmt::Return(e) => live_in_expr(e, env, fn_reads, sig_dims, out),
+            Stmt::Block { body, .. } => live_in_stmts(body, env, fn_reads, sig_dims, out),
+        }
+    }
 }
 
 /// Lifts every `SC_MODULE` of a generated header. Modules must appear before the modules

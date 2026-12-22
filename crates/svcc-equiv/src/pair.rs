@@ -589,6 +589,9 @@ pub(crate) struct Query {
     pub(crate) smt: String,
     /// `(name, term)` pairs printed when the query is satisfiable.
     pub(crate) watch: Vec<(String, String)>,
+    /// When either side has Btor2 `constraint` lines, holds the exact query prefix without the
+    /// miter difference assertion so `UNSAT` proofs can be checked for constraint vacuity.
+    pub(crate) vacuity_smt: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -704,13 +707,25 @@ fn build_query(
         let last = steps - 1;
         bad.push(format!("(distinct s{last}_{a} i{last}_{b})"));
     }
+    let vacuity_smt = if !spec.constraints.is_empty() || !imp.constraints.is_empty() {
+        Some(format!("{smt}(check-sat)\n"))
+    } else {
+        None
+    };
     if bad.is_empty() {
-        smt.push_str("(assert false)\n");
+        return Err(SvccError::new(
+            STAGE,
+            "equivalence miter has no comparison obligations",
+        ));
     } else {
         let _ = writeln!(smt, "(assert (or {}))", bad.join("\n  "));
     }
     smt.push_str("(check-sat)\n");
-    Ok(Query { smt, watch })
+    Ok(Query {
+        smt,
+        watch,
+        vacuity_smt,
+    })
 }
 
 /// Runs a query; on `sat` asks for the watched values and returns them as text.
@@ -845,6 +860,11 @@ pub fn prove_btor2_pair(
         report.bound_steps = steps;
         match v {
             SmtVerdict::EquivalentUnsat => {
+                if !verify_non_vacuous(&q, &mut report, &mut notes) {
+                    report.verdict = PairVerdict::Inconclusive;
+                    report.notes = notes;
+                    return Ok(report);
+                }
                 report.verdict = PairVerdict::ProvedInductive;
                 report.notes = notes;
                 return Ok(report);
@@ -900,6 +920,11 @@ pub fn prove_btor2_pair(
         report.bound_steps = steps;
         match v {
             SmtVerdict::EquivalentUnsat => {
+                if !verify_non_vacuous(&q, &mut report, &mut notes) {
+                    report.verdict = PairVerdict::Inconclusive;
+                    report.notes = notes;
+                    return Ok(report);
+                }
                 report.verdict = PairVerdict::ProvedInductive;
                 notes.push(format!(
                     "holds from an arbitrary state: outputs agree in every step after the first {}",
@@ -995,6 +1020,11 @@ pub fn prove_btor2_pair(
                 return Ok(report);
             }
             SmtVerdict::EquivalentUnsat => {
+                if !verify_non_vacuous(&q, &mut report, &mut notes) {
+                    report.verdict = PairVerdict::Inconclusive;
+                    report.notes = notes;
+                    return Ok(report);
+                }
                 if idx + 1 == depths.len() {
                     // Base case holds for 0..k; when 1-step name-paired induction did not close
                     // (e.g. clock-gating rewrite changing state encoding), try sound k-induction
@@ -1056,6 +1086,9 @@ pub fn prove_btor2_pair(
                                     report.solver_time_us += kus;
                                     report.smtlib2_bytes = kbytes;
                                     if kv == SmtVerdict::EquivalentUnsat {
+                                        if !verify_non_vacuous(&kq, &mut report, &mut notes) {
+                                            continue 'kind;
+                                        }
                                         report.verdict = PairVerdict::ProvedInductive;
                                         report.bound_steps = kind_k + 1;
                                         notes.push(format!(
@@ -1150,8 +1183,16 @@ fn build_kinduction_base_query(
             }
         }
     }
+    let vacuity_smt = if !spec.constraints.is_empty() || !imp.constraints.is_empty() {
+        Some(format!("{smt}(check-sat)\n"))
+    } else {
+        None
+    };
     if bad.is_empty() {
-        smt.push_str("(assert false)\n");
+        return Err(SvccError::new(
+            STAGE,
+            "k-induction base query has no comparison obligations",
+        ));
     } else {
         let _ = writeln!(smt, "(assert (or {}))", bad.join("\n  "));
     }
@@ -1159,6 +1200,7 @@ fn build_kinduction_base_query(
     Ok(Query {
         smt,
         watch: Vec::new(),
+        vacuity_smt,
     })
 }
 
@@ -1283,8 +1325,16 @@ fn build_kinduction_query(
             bad.push(format!("(distinct {t} (_ bv0 {}))", spec.width(r)?));
         }
     }
+    let vacuity_smt = if !spec.constraints.is_empty() || !imp.constraints.is_empty() {
+        Some(format!("{smt}(check-sat)\n"))
+    } else {
+        None
+    };
     if bad.is_empty() {
-        smt.push_str("(assert false)\n");
+        return Err(SvccError::new(
+            STAGE,
+            "k-induction step query has no comparison obligations",
+        ));
     } else {
         let _ = writeln!(smt, "(assert (or {}))", bad.join("\n  "));
     }
@@ -1292,7 +1342,34 @@ fn build_kinduction_query(
     Ok(Query {
         smt,
         watch: Vec::new(),
+        vacuity_smt,
     })
+}
+
+/// Checks that the asserted Btor2 constraints of `q` are satisfiable on their own so an
+/// unsatisfiable `constraint` cannot make an equivalence proof vacuously `UNSAT`.
+fn verify_non_vacuous(q: &Query, report: &mut PairReport, notes: &mut Vec<String>) -> bool {
+    let Some(vsmt) = &q.vacuity_smt else {
+        return true;
+    };
+    let t0 = Instant::now();
+    let (v, _) = run_z3_stdin(vsmt);
+    report.solver_time_us += t0.elapsed().as_micros() as u64;
+    match v {
+        // `CounterexampleSat` means Z3 returned `sat`: at least one trace satisfies the constraints.
+        SmtVerdict::CounterexampleSat => true,
+        SmtVerdict::EquivalentUnsat => {
+            notes.push(
+                "vacuous proof rejected: Btor2 constraints are unsatisfiable on their own"
+                    .to_string(),
+            );
+            false
+        }
+        SmtVerdict::SolverUnavailable => {
+            notes.push("vacuity check on Btor2 constraints: solver gave no answer".to_string());
+            false
+        }
+    }
 }
 
 fn is_zero_term(t: &str) -> bool {

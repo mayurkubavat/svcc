@@ -236,8 +236,8 @@ fn an_unmodelled_form_is_not_covered_rather_than_passed() {
     // reported as not covered, never silently passed.
     let unmodelled = prove_edited(sv, |c| {
         c.replace(
-            "for (int _k = 0; _k < 32; ++_k)",
-            "int _k = 0; while (_k < 32)",
+            "for (int svcc_tmp_k = 0; svcc_tmp_k < 32; ++svcc_tmp_k)",
+            "int svcc_tmp_k = 0; while (svcc_tmp_k < 32)",
         )
     });
     assert_eq!(unmodelled.lowering.verdict, PairVerdict::ProvedInductive);
@@ -535,4 +535,102 @@ fn macro_expanded_rtl_proof_diagnostics_include_sv_span_and_macro_origin() {
         "{:?}",
         bad_cpp.notes
     );
+}
+
+/// Combinational `assign y = t, t = ~a;`: `rtl2sc` emits separate `SC_METHOD`s and passes
+/// induction, whereas a single-`SC_METHOD` header that copies `t`, writes `y` from the prior
+/// delta's `t`, and overwrites `t` afterwards is rejected by `hdl_lift` (even if `t` is added
+/// to `sensitive`).
+#[test]
+fn combinational_live_in_self_read_and_missing_array_sensitivity_are_rejected() {
+    let sv = "module assign_order(input logic [3:0] a, output logic [3:0] y);\n  logic [3:0] t;\n  assign y = t, t = ~a;\nendmodule\n";
+    let ok = prove(sv);
+    assert_eq!(ok.lowering.verdict, PairVerdict::ProvedInductive);
+    assert_eq!(cpp_verdict(&ok), PairVerdict::ProvedInductive);
+
+    let bad_single_method = r#"
+#pragma once
+#include <cstdint>
+#include <systemc>
+SC_MODULE(assign_order) {
+  sc_core::sc_in<sc_dt::sc_uint<4>> a{"a"};
+  sc_core::sc_out<sc_dt::sc_uint<4>> y{"y"};
+  sc_core::sc_signal<sc_dt::sc_uint<4>> t{"t"};
+  void assign_y() {
+    sc_dt::sc_uint<4> t_v = t.read();
+    y.write(t_v);
+    t_v = sc_dt::sc_uint<4>(~a.read());
+    t.write(t_v);
+  }
+  SC_CTOR(assign_order) {
+    SC_METHOD(assign_y);
+    sensitive << a;
+  }
+};
+"#;
+    let r_bad = prove_rtl(
+        "assign_order.sv",
+        sv,
+        &RtlProveOptions {
+            header: Some(bad_single_method.into()),
+            ..Default::default()
+        },
+    )
+    .expect("prove_rtl");
+    assert!(!r_bad.cpp_ok());
+    assert!(
+        r_bad
+            .cpp_unchecked
+            .as_deref()
+            .unwrap_or("")
+            .contains("reads prior value of signal 't' that it also writes"),
+        "{:?}",
+        r_bad.cpp_unchecked
+    );
+
+    // Even adding `sensitive << t` does not make a combinational prior-delta self-read valid.
+    let bad_with_sens = bad_single_method.replace("sensitive << a;", "sensitive << a << t;");
+    assert!(lift_hdl_design(&bad_with_sens).is_err());
+
+    // Partial bit-select combinational self-read (`t_v[0] = ~t_v[0]`) is also rejected.
+    let bad_bit_self_read = r#"
+SC_MODULE(bit_loop) {
+  sc_core::sc_in<bool> a{"a"};
+  sc_core::sc_out<sc_dt::sc_uint<4>> t{"t"};
+  void comb() {
+    sc_dt::sc_uint<4> t_v = t.read();
+    t_v[0] = !bool(t_v[0]);
+    t_v.range(3, 1) = sc_dt::sc_uint<3>(a.read());
+    t.write(t_v);
+  }
+  SC_CTOR(bit_loop) {
+    SC_METHOD(comb);
+    sensitive << a;
+  }
+};
+"#;
+    let e_bit = lift_hdl_design(bad_bit_self_read).expect_err("bit self-read must fail");
+    assert!(
+        e_bit
+            .message
+            .contains("reads prior value of signal 't' that it also writes"),
+        "{e_bit}"
+    );
+
+    // Partial unpacked-array driver (`array_elems.sv`): dropping `sensitive << stage[0]` must
+    // be rejected rather than exempted by the array alias on `stage`.
+    let ae_sv = include_str!("../../../testdata/rtl/array_elems.sv");
+    let (ae_sc, _) = svcc::sv_rtl_to_sc("array_elems.sv", ae_sv, &[]).expect("rtl2sc array_elems");
+    let ae_missing_sens = ae_sc.replacen("sensitive << stage[0];", "sensitive << a;", 1);
+    assert_ne!(ae_sc, ae_missing_sens);
+    let e_ae = lift_hdl_design(&ae_missing_sens).expect_err("missing stage[0] sensitivity");
+    assert!(e_ae.message.contains("not sensitive to 'stage'"), "{e_ae}");
+}
+
+#[test]
+fn signed_arithmetic_right_shift_is_proved_without_ub() {
+    let sv = "module sra_mod(input logic signed [15:0] x, input logic [4:0] sh, output logic signed [15:0] y0, y7, yv);\n  assign y0 = x >>> 0;\n  assign y7 = x >>> 15;\n  assign yv = x >>> sh;\nendmodule\n";
+    let r = prove(sv);
+    assert_eq!(r.lowering.verdict, PairVerdict::ProvedInductive);
+    assert_eq!(cpp_verdict(&r), PairVerdict::ProvedInductive);
 }

@@ -43,7 +43,7 @@ pub fn emit_hdl_design_sv(design: &Design, prefix: &str) -> Result<String, SvccE
             ntemp: 0,
             taken: BTreeSet::new(),
             ret: None,
-            in_comb: false,
+            downgrade_comb_nba: false,
             comb_bit_drivers,
         };
         em.module(&mut out);
@@ -105,7 +105,9 @@ struct Em<'a> {
     ntemp: u32,
     taken: BTreeSet<String>,
     ret: Option<RetCtx>,
-    in_comb: bool,
+    /// True inside a `ProcKind::Comb` block whose NBA targets are completely disjoint from its
+    /// read set, making `=` and `<=` semantically identical for `always @*` / latch lowering.
+    downgrade_comb_nba: bool,
     /// Unconditional single-driver combinational 1-bit signals (`sig -> rhs`).
     comb_bit_drivers: BTreeMap<String, &'a Expr>,
 }
@@ -334,8 +336,19 @@ impl<'a> Em<'a> {
             self.err(format!("process '{}' contains a return", p.name));
         }
         let is_seq = matches!(p.kind, ProcKind::Seq { .. });
-        let prev_in_comb = self.in_comb;
-        self.in_comb = !is_seq;
+        let prev_downgrade = self.downgrade_comb_nba;
+        self.downgrade_comb_nba = if !is_seq {
+            let mut reads = BTreeSet::new();
+            let mut nba_writes = BTreeSet::new();
+            let mut blocking_writes = BTreeSet::new();
+            self.m.reads(&p.body, &mut reads);
+            collect_comb_writes(&p.body, &mut nba_writes, &mut blocking_writes);
+            !nba_writes.is_empty()
+                && nba_writes.is_disjoint(&reads)
+                && nba_writes.is_disjoint(&blocking_writes)
+        } else {
+            false
+        };
         // An edge-triggered block with an asynchronous control must keep the shape
         // `if (ctrl) ... else ...` at its top. Start values of locals, and constant
         // assignments to locals that precede the `if`, go into both branches.
@@ -497,7 +510,7 @@ impl<'a> Em<'a> {
             }
         }
         out.push_str("  end\n");
-        self.in_comb = prev_in_comb;
+        self.downgrade_comb_nba = prev_downgrade;
     }
 
     // ------------------------------------------------------------------
@@ -530,7 +543,7 @@ impl<'a> Em<'a> {
                 lhs,
                 rhs,
                 nonblocking,
-            } => self.assign(out, lhs, rhs, *nonblocking && !self.in_comb, ind),
+            } => self.assign(out, lhs, rhs, *nonblocking && !self.downgrade_comb_nba, ind),
             Stmt::If {
                 cond,
                 then_s,
@@ -1053,11 +1066,7 @@ impl<'a> Em<'a> {
             BinOp::Pow => {
                 let a = self.fit(lhs, ty);
                 let b = self.ex(rhs);
-                let a_s = if ty.s {
-                    format!("$signed({a})")
-                } else {
-                    a
-                };
+                let a_s = if ty.s { format!("$signed({a})") } else { a };
                 let b_s = if rhs.ty().s {
                     format!("$signed({b})")
                 } else {
@@ -1401,6 +1410,46 @@ fn collect_block_locals(ss: &[Stmt], out: &mut Vec<LocalVar>) {
                 collect_block_locals(body, out);
             }
             Stmt::Assign { .. } | Stmt::Return(_) => {}
+        }
+    }
+}
+
+fn collect_comb_writes(ss: &[Stmt], nba: &mut BTreeSet<String>, blocking: &mut BTreeSet<String>) {
+    for s in ss {
+        match s {
+            Stmt::Assign {
+                lhs, nonblocking, ..
+            } => match &lhs.base {
+                LvBase::Sig { name, .. } | LvBase::Elem { name, .. } => {
+                    if *nonblocking {
+                        nba.insert(name.clone());
+                    } else {
+                        blocking.insert(name.clone());
+                    }
+                }
+                LvBase::Local { .. } => {}
+            },
+            Stmt::Return(_) => {}
+            Stmt::If { then_s, else_s, .. } => {
+                collect_comb_writes(then_s, nba, blocking);
+                collect_comb_writes(else_s, nba, blocking);
+            }
+            Stmt::Case { arms, default, .. } => {
+                for a in arms {
+                    collect_comb_writes(&a.body, nba, blocking);
+                }
+                if let Some(d) = default {
+                    collect_comb_writes(d, nba, blocking);
+                }
+            }
+            Stmt::For {
+                init, step, body, ..
+            } => {
+                collect_comb_writes(init, nba, blocking);
+                collect_comb_writes(step, nba, blocking);
+                collect_comb_writes(body, nba, blocking);
+            }
+            Stmt::Block { body, .. } => collect_comb_writes(body, nba, blocking),
         }
     }
 }

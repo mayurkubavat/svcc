@@ -5,8 +5,12 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 if [[ -d ".github/workflows" ]]; then
-  echo "FATAL: .github/workflows directory detected — GitHub Actions are strictly forbidden." >&2
-  exit 1
+  bad_workflows="$(find .github/workflows -mindepth 1 -maxdepth 1 ! -name 'python.yml' -print)"
+  if [[ -n "$bad_workflows" ]]; then
+    echo "FATAL: unexpected files under .github/workflows (only python.yml for PyPI OIDC Trusted Publishing is allowed):" >&2
+    echo "$bad_workflows" >&2
+    exit 1
+  fi
 fi
 
 echo "==> [1/8] cargo fmt --all -- --check"

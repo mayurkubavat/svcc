@@ -1197,7 +1197,8 @@ fn parse_typedef_struct(
     if name.is_empty() {
         return None;
     }
-    let enum_widths: HashMap<String, u32> = enums.iter().map(|e| (e.name.clone(), e.width)).collect();
+    let enum_widths: HashMap<String, u32> =
+        enums.iter().map(|e| (e.name.clone(), e.width)).collect();
     let struct_names: HashSet<String> = existing_structs.iter().map(|s| s.name.clone()).collect();
     let struct_widths: HashMap<String, u32> = existing_structs
         .iter()
@@ -1243,12 +1244,8 @@ fn parse_typedef_struct(
         if fname.is_empty() || fty_s.is_empty() {
             continue;
         }
-        let mut ty = parse_sv_property_type_with_structs(
-            fty_s,
-            &enum_widths,
-            &struct_names,
-            &struct_widths,
-        );
+        let mut ty =
+            parse_sv_property_type_with_structs(fty_s, &enum_widths, &struct_names, &struct_widths);
         rewrite_nettype_to_real(&mut ty, &nettype_names);
         if let Some(dim_s) = unpacked_dim {
             ty = wrap_sv_aggregate_dim(ty, dim_s, &enum_widths, &struct_names);
@@ -2262,12 +2259,7 @@ fn lower_single_stmt(
         SyntaxKind::IfStmt => {
             let kids: Vec<NodeId> = tree
                 .children(stmt)
-                .filter(|&c| {
-                    !matches!(
-                        tree.kind(c),
-                        SyntaxKind::Attribute | SyntaxKind::StmtLabel
-                    )
-                })
+                .filter(|&c| !matches!(tree.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel))
                 .collect();
             if kids.len() >= 2 {
                 let cond = tree.text(kids[0]).trim().to_string();

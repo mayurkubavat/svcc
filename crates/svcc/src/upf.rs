@@ -319,18 +319,6 @@ fn run_upf_proofs(
         .module(&rep.top)
         .ok_or_else(|| SvccError::new(STAGE, "lowered top module missing"))?;
 
-    let func_outputs: Vec<String> = top_mod
-        .ports
-        .iter()
-        .filter(|p| {
-            p.dir == Dir::Out
-                && p.name != UB_FLAG
-                && !p.name.starts_with("upf__")
-                && p.dims.is_empty()
-        })
-        .map(|p| p.name.clone())
-        .collect();
-
     let top_btor = design_to_btor2(&rep.design, &rep.top, "svcc_upf__")?;
     let pref_top = format!("svcc_upf__{}", rep.top);
     let top_side = PairSide {
@@ -338,6 +326,24 @@ fn run_upf_proofs(
         top: &pref_top,
         outputs: &top_btor.outputs,
     };
+
+    // Include both scalar and scalarized unpacked-array functional outputs from `top_btor.outputs`.
+    let func_port_names: std::collections::BTreeSet<&str> = top_mod
+        .ports
+        .iter()
+        .filter(|p| p.dir == Dir::Out && p.name != UB_FLAG && !p.name.starts_with("upf__"))
+        .map(|p| p.name.as_str())
+        .collect();
+    let func_outputs: Vec<String> = top_btor
+        .outputs
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            let base = name.split('[').next().unwrap_or(name.as_str());
+            func_port_names.contains(base)
+        })
+        .cloned()
+        .collect();
 
     // 1. If lifted from C++17 SystemC, prove `svcc__ub == 0` under UPF lowering.
     let cpp_ub_bmc = if is_cpp && top_mod.ports.iter().any(|p| p.name == UB_FLAG) {

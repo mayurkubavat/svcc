@@ -26,11 +26,50 @@ def git_head(repo: Path) -> str:
         return "uncommitted"
 
 
-def rustc_ver() -> str:
+def cmd_first_line(cmd: list[str]) -> str:
     try:
-        return subprocess.check_output(["rustc", "--version"], text=True).strip()
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=10).strip()
+        return out.splitlines()[0].strip() if out else "unknown"
     except Exception:
         return "unknown"
+
+
+def rustc_ver() -> str:
+    ver = cmd_first_line(["rustc", "--version"])
+    if ver == "unknown":
+        fallback = Path.home() / ".cargo" / "bin" / "rustc"
+        if fallback.exists():
+            ver = cmd_first_line([str(fallback), "--version"])
+    if ver == "unknown":
+        raise RuntimeError("rustc --version could not be resolved (refusing to log 'unknown')")
+    return ver
+
+
+def host_details() -> dict[str, object]:
+    import os
+    import sys
+
+    cpu = "unknown"
+    ram_gb = None
+    if sys.platform == "darwin":
+        cpu = cmd_first_line(["sysctl", "-n", "machdep.cpu.brand_string"])
+        mem_s = cmd_first_line(["sysctl", "-n", "hw.memsize"])
+        if mem_s.isdigit():
+            ram_gb = round(int(mem_s) / (1 << 30), 1)
+    elif Path("/proc/cpuinfo").exists():
+        for line in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+            if "model name" in line:
+                cpu = line.split(":", 1)[1].strip()
+                break
+    return {
+        "os": f"{platform.system()}-{platform.release()}-{platform.machine()}",
+        "cpu": cpu,
+        "logical_cores": os.cpu_count(),
+        "ram_gb": ram_gb,
+        "z3": cmd_first_line(["z3", "--version"]),
+        "verilator": cmd_first_line(["verilator", "--version"]),
+        "yosys": cmd_first_line(["yosys", "-V"]),
+    }
 
 
 def main() -> None:
@@ -49,12 +88,14 @@ def main() -> None:
     ts = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     metrics = json.loads(args.metrics_json)
 
+    details = host_details()
     record = {
         "timestamp_utc": ts,
         "milestone": args.milestone,
         "title": args.title,
         "git_commit": git_head(repo),
         "host": f"{platform.system()}-{platform.machine()}",
+        "host_details": details,
         "rustc": rustc_ver(),
         "command": args.command,
         "metrics": metrics,

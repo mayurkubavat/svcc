@@ -417,8 +417,12 @@ int sc_main(int argc, char* argv[]) {
     );
 
     // Z3 RTL inductive equivalence for the wrapped SV module.
-    let rtl_rep = prove_rtl("four_state_probe_rtl.sv", sv_rtl, &RtlProveOptions::default())
-        .expect("prove_rtl four_state_probe_rtl");
+    let rtl_rep = prove_rtl(
+        "four_state_probe_rtl.sv",
+        sv_rtl,
+        &RtlProveOptions::default(),
+    )
+    .expect("prove_rtl four_state_probe_rtl");
     assert_eq!(
         rtl_rep.generated_cpp.as_ref().map(|r| r.verdict),
         Some(PairVerdict::ProvedInductive),
@@ -479,11 +483,13 @@ endclass
 "#;
     let rnm_hpp = svcc::sv_to_sc("rnm_boundary.sv", sv).expect("sv_to_sc rnm_boundary");
     assert!(
-        rnm_hpp.contains("using svcc_channel_wreal_avg_t = svcc_rnm_sc_channel<&resolve_avg_real>;"),
+        rnm_hpp
+            .contains("using svcc_channel_wreal_avg_t = svcc_rnm_sc_channel<&resolve_avg_real>;"),
         "expected lowered nettype avg channel:\n{rnm_hpp}"
     );
     assert!(
-        rnm_hpp.contains("using svcc_channel_wreal_sum_t = svcc_rnm_sc_channel<&resolve_sum_real>;"),
+        rnm_hpp
+            .contains("using svcc_channel_wreal_sum_t = svcc_rnm_sc_channel<&resolve_sum_real>;"),
         "expected lowered nettype sum channel:\n{rnm_hpp}"
     );
 

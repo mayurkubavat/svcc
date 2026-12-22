@@ -114,21 +114,21 @@ venue = "Accellera standard, version 1.4.7"
 type = "misc"
 url = "https://www.accellera.org/downloads/standards/systemc"
 oa_page = "https://www.accellera.org/downloads/standards/systemc"
-note = "The Accellera text that became IEEE 1666.1; freely downloadable and easier to quote. Lists supported and unsupported types, process kinds, reset and clocking forms."
+note = "The normative Accellera SystemC synthesizable subset (IEEE Std 1666.1-2016 is SystemC-AMS, not the synthesizable subset); freely downloadable. Lists supported and unsupported types, process kinds, reset and clocking forms."
 
 [[paper]]
 key = "ieee1666_1_2016"
 section = "synth"
-priority = "core"
-title = "IEEE Standard for Standard SystemC Language Reference Manual: Synthesizable Subset"
+priority = "related"
+title = "IEEE Standard for Standard SystemC(R) Analog/Mixed-Signal Extensions Language Reference Manual"
 authors = ["{IEEE}"]
 year = 2016
 venue = "IEEE Std 1666.1-2016"
 type = "misc"
-doi = "10.1109/IEEESTD.2016.7438896"
-url = "https://doi.org/10.1109/IEEESTD.2016.7438896"
-in_paper = true
-note = "The normative SystemC synthesizable subset. svcc's fail-closed C2RTL and SC_MODULE lifting rules should be traceable to its clauses; free through the IEEE GET program."
+doi = "10.1109/IEEESTD.2016.7448795"
+url = "https://doi.org/10.1109/IEEESTD.2016.7448795"
+in_paper = false
+note = "SystemC-AMS standard (do NOT cite for the SystemC synthesizable subset; cite accellera2016synth instead)."
 
 [[paper]]
 key = "sutherland2014synth"
@@ -429,10 +429,10 @@ section = "sv2c"
 priority = "core"
 title = "Verilator: Open Simulation: Growing Up"
 authors = ["Wilson Snyder"]
-year = 2020
-venue = "DVCon US 2020"
+year = 2013
+venue = "DVClub Bristol (Jan 2013)"
 type = "inproceedings"
-url = "https://www.veripool.org/verilator/"
+url = "https://www.veripool.org/papers/"
 in_paper = true
 note = "Verilator compiles synthesizable SV to C++ or SystemC cycle models. The dominant SV-to-SystemC path today; svcc differs by emitting readable source and checking equivalence."
 
@@ -1929,8 +1929,8 @@ authors = ["{IEEE}"]
 year = 2023
 venue = "IEEE Std 1666-2023"
 type = "misc"
-doi = "10.1109/IEEESTD.2023.10264177"
-url = "https://doi.org/10.1109/IEEESTD.2023.10264177"
+doi = "10.1109/IEEESTD.2023.10246125"
+url = "https://doi.org/10.1109/IEEESTD.2023.10246125"
 in_paper = true
 note = "SystemC language reference manual; simulation semantics are in clause 4."
 

@@ -109,15 +109,31 @@ pub fn emit_verilator_bridge(design: &Design) -> String {
             let vty = verilator_port_ty(p.ty, p.scalar);
             if sty != vty {
                 if p.ty.w <= 32 {
-                    let _ = writeln!(
-                        out,
-                        "    {pname}.write(static_cast<uint32_t>(svcc_sig_{pname}.read().to_uint()));"
-                    );
+                    if p.ty.s {
+                        let _ = writeln!(
+                            out,
+                            "    {pname}.write(static_cast<uint32_t>(sc_dt::sc_uint<{}>(svcc_sig_{pname}.read()).to_uint()));",
+                            p.ty.w
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "    {pname}.write(static_cast<uint32_t>(svcc_sig_{pname}.read().to_uint()));"
+                        );
+                    }
                 } else if p.ty.w <= 64 {
-                    let _ = writeln!(
-                        out,
-                        "    {pname}.write(static_cast<uint64_t>(svcc_sig_{pname}.read().to_uint64()));"
-                    );
+                    if p.ty.s {
+                        let _ = writeln!(
+                            out,
+                            "    {pname}.write(static_cast<uint64_t>(sc_dt::sc_uint<{}>(svcc_sig_{pname}.read()).to_uint64()));",
+                            p.ty.w
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "    {pname}.write(static_cast<uint64_t>(svcc_sig_{pname}.read().to_uint64()));"
+                        );
+                    }
                 } else {
                     let _ = writeln!(
                         out,
@@ -263,19 +279,13 @@ pub fn emit_four_state_cosim_bridge(design: &Design) -> String {
                     out,
                     "      if (v != sc_dt::SC_LOGIC_0 && v != sc_dt::SC_LOGIC_1) any_xz = true;"
                 );
-                let _ = writeln!(
-                    out,
-                    "      svcc_sig_{pname}.write(v == sc_dt::SC_LOGIC_1);"
-                );
+                let _ = writeln!(out, "      svcc_sig_{pname}.write(v == sc_dt::SC_LOGIC_1);");
                 let _ = writeln!(out, "    }}");
             } else if p.ty.w <= 64 {
                 let w = p.ty.w;
                 let _ = writeln!(out, "    {{");
                 let _ = writeln!(out, "      const sc_dt::sc_lv<{w}> v = {pname}.read();");
-                let _ = writeln!(
-                    out,
-                    "      if (svcc_sc_lv_has_xz<{w}>(v)) any_xz = true;"
-                );
+                let _ = writeln!(out, "      if (svcc_sc_lv_has_xz<{w}>(v)) any_xz = true;");
                 let _ = writeln!(
                     out,
                     "      svcc_sig_{pname}.write({sty}(svcc_sc_lv_to_u64_safe<{w}>(v)));"
@@ -285,10 +295,7 @@ pub fn emit_four_state_cosim_bridge(design: &Design) -> String {
                 let w = p.ty.w;
                 let _ = writeln!(out, "    {{");
                 let _ = writeln!(out, "      const sc_dt::sc_lv<{w}> v = {pname}.read();");
-                let _ = writeln!(
-                    out,
-                    "      if (svcc_sc_lv_has_xz<{w}>(v)) any_xz = true;"
-                );
+                let _ = writeln!(out, "      if (svcc_sc_lv_has_xz<{w}>(v)) any_xz = true;");
                 let _ = writeln!(out, "      sc_dt::sc_biguint<{w}> tmp = 0;");
                 let _ = writeln!(
                     out,
@@ -522,7 +529,11 @@ pub fn cname(name: &str) -> String {
         "timed_out",
         "watching",
     ];
-    if RESERVED.contains(&name) || name.starts_with("sc_") || name.starts_with("SC_") {
+    if RESERVED.contains(&name)
+        || name.starts_with("sc_")
+        || name.starts_with("SC_")
+        || name.starts_with("svcc_tmp_")
+    {
         format!("{name}_")
     } else {
         name.to_string()
@@ -699,7 +710,17 @@ struct Env {
     ranges: HashMap<String, (i128, i128)>,
     /// `Ty::INT` locals that receive partial bit/part-select writes and are emitted as `sc_int<32>`.
     sc_locals: BTreeSet<String>,
+    /// True while emitting a helper function body (maps implicit `_ret` to hygienic `svcc_tmp_ret`).
+    in_func: bool,
     depth: u32,
+}
+
+fn local_cname(name: &str, env: &Env) -> String {
+    if env.in_func && name == "_ret" {
+        "svcc_tmp_ret".to_string()
+    } else {
+        cname(name)
+    }
 }
 
 struct Em<'a> {
@@ -900,7 +921,10 @@ impl<'a> Em<'a> {
     }
 
     fn function(&mut self, out: &mut String, f: &Function) {
-        let mut env = Env::default();
+        let mut env = Env {
+            in_func: true,
+            ..Default::default()
+        };
         collect_partial_int_locals(&f.body, &mut env.sc_locals);
         let args: Vec<String> = f
             .args
@@ -925,7 +949,7 @@ impl<'a> Em<'a> {
         let ret_sc = f.ret == Ty::INT && env.sc_locals.contains("_ret");
         let _ = writeln!(
             body,
-            "    {} _ret{};",
+            "    {} svcc_tmp_ret{};",
             if ret_sc {
                 sc_ty(f.ret)
             } else {
@@ -937,9 +961,9 @@ impl<'a> Em<'a> {
         self.stmts(&mut body, &f.body, &mut env, "    ", Some(f.ret));
         out.push_str(&body);
         if ret_sc {
-            out.push_str("    return int(_ret);\n  }\n");
+            out.push_str("    return int(svcc_tmp_ret);\n  }\n");
         } else {
-            out.push_str("    return _ret;\n  }\n");
+            out.push_str("    return svcc_tmp_ret;\n  }\n");
         }
     }
 
@@ -1050,7 +1074,7 @@ impl<'a> Em<'a> {
                 let _ = writeln!(body, "    {t} {sh}[{n}];");
                 let _ = writeln!(
                     body,
-                    "    for (unsigned k = 0; k < {n}; ++k) {sh}[k] = {}[k].read();",
+                    "    for (unsigned svcc_tmp_k = 0; svcc_tmp_k < {n}; ++svcc_tmp_k) {sh}[svcc_tmp_k] = {}[svcc_tmp_k].read();",
                     cname(name)
                 );
             }
@@ -1074,7 +1098,7 @@ impl<'a> Em<'a> {
                     None => {
                         let _ = writeln!(
                             body,
-                            "    for (unsigned k = 0; k < {n}; ++k) {}[k].write({sh}[k]);",
+                            "    for (unsigned svcc_tmp_k = 0; svcc_tmp_k < {n}; ++svcc_tmp_k) {}[svcc_tmp_k].write({sh}[svcc_tmp_k]);",
                             cname(name)
                         );
                     }
@@ -1125,20 +1149,26 @@ impl<'a> Em<'a> {
                     let n = match s {
                         Sens::Sig(n) | Sens::Elem(n, _) | Sens::Array(n) => n,
                     };
-                    // A block is not sensitive to what it assigns itself, unless several
-                    // source blocks were merged and one reads what another drives. For an
-                    // array this is decided per element.
-                    let own = match s {
-                        Sens::Sig(_) => writes.contains_key(n),
-                        Sens::Elem(_, i) => match self.written_elems(&writes, n) {
-                            Some(elems) => elems.contains(i),
-                            None => writes.contains_key(n),
-                        },
+                    // A block is not sensitive to what it assigns via blocking writes (which read
+                    // through a local copy), unless several source blocks were merged and one
+                    // reads what another drives. Nonblocking writes (`<=`) take effect on the next
+                    // delta cycle, so a combinational block that also reads its NBA target MUST
+                    // stay sensitive to it in order to re-trigger and converge.
+                    let own_blocking = match s {
+                        Sens::Sig(_) => writes.get(n).is_some_and(|w| w.blocking),
+                        Sens::Elem(_, i) => {
+                            writes.get(n).is_some_and(|w| w.blocking)
+                                && match self.written_elems(&writes, n) {
+                                    Some(elems) => elems.contains(i),
+                                    None => true,
+                                }
+                        }
                         Sens::Array(_) => {
-                            writes.contains_key(n) && self.written_elems(&writes, n).is_none()
+                            writes.get(n).is_some_and(|w| w.blocking)
+                                && self.written_elems(&writes, n).is_none()
                         }
                     };
-                    if own && p.merged_from <= 1 {
+                    if own_blocking && p.merged_from <= 1 {
                         continue;
                     }
                     match s {
@@ -1439,7 +1469,11 @@ impl<'a> Em<'a> {
                 } else {
                     self.to_local(v, *ty)
                 };
-                parts.push(format!("{} = {}", cname(name), strip_parens(&rhs_code)));
+                parts.push(format!(
+                    "{} = {}",
+                    local_cname(name, env),
+                    strip_parens(&rhs_code)
+                ));
             }
         }
         parts.join(", ")
@@ -1480,7 +1514,7 @@ impl<'a> Em<'a> {
             for a in arms {
                 for p in &a.pats {
                     if let Pat::Const { value, .. } = p {
-                        let _ = writeln!(out, "{ind2}case {}:", value[0]);
+                        let _ = writeln!(out, "{ind2}case {}:", lit64(value[0], ty.w));
                     }
                 }
                 self.stmts(out, &a.body, env, &ind3, ret);
@@ -1496,7 +1530,7 @@ impl<'a> Em<'a> {
         }
         // Priority chain on a single evaluation of the selector.
         env.depth += 1;
-        let tmp = format!("_sel{}", env.depth);
+        let tmp = format!("svcc_tmp_sel{}", env.depth);
         let uty = Ty::unsigned(ty.w);
         let s = self.ex(sel, env);
         let bits = self.bits(s, ty);
@@ -1591,7 +1625,7 @@ impl<'a> Em<'a> {
         // `var`: a C++ variable (local, or local copy of a signal); `sig`: a signal to `.write`.
         let mut guard: Vec<String> = Vec::new();
         let (var, sig, scalar): (Option<String>, Option<String>, bool) = match &lhs.base {
-            LvBase::Local { name, ty } => (Some(cname(name)), None, *ty == Ty::BIT),
+            LvBase::Local { name, ty } => (Some(local_cname(name, env)), None, *ty == Ty::BIT),
             LvBase::Sig { name, .. } => {
                 let scalar = self.sig_scalar(name);
                 let copy = if nonblocking {
@@ -1669,7 +1703,7 @@ impl<'a> Em<'a> {
                         Some(d) => {
                             let dv = self.ex(d, env);
                             let pos = if sel.lo == 0 {
-                                dv.code
+                                dv.code.clone()
                             } else {
                                 format!("({} + {})", dv.code, sel.lo)
                             };
@@ -1681,7 +1715,13 @@ impl<'a> Em<'a> {
                                 pos
                             } else {
                                 // Only the bits that fall inside the target are written.
-                                let p = format!("_p{}", env.depth + 1);
+                                // Check index bounds before adding `sel.lo` to avoid unsigned
+                                // wraparound or signed overflow UB on `d + sel.lo`.
+                                if !d.ty().s && sel.lo >= bty.w {
+                                    return;
+                                }
+                                env.depth += 1;
+                                let p = format!("svcc_tmp_p{}", env.depth);
                                 let write = if sel.w == 1 {
                                     format!(
                                         "if ({p} >= 0 && {p} < {}) {v}[int({p})] = {value};",
@@ -1689,19 +1729,58 @@ impl<'a> Em<'a> {
                                     )
                                 } else {
                                     let src = format!(
-                                        "const {} _s = {value};",
+                                        "const {} svcc_tmp_s = {value};",
                                         sc_ty(Ty::unsigned(sel.w))
                                     );
                                     format!(
-                                        "{src} for (int _k = 0; _k < {}; ++_k) if ({p} + _k >= 0 && {p} + _k < {}) {v}[int({p} + _k)] = bool(_s[_k]);",
+                                        "{src} for (int svcc_tmp_k = 0; svcc_tmp_k < {}; ++svcc_tmp_k) if ({p} + svcc_tmp_k >= 0 && {p} + svcc_tmp_k < {}) {v}[int({p} + svcc_tmp_k)] = bool(svcc_tmp_s[svcc_tmp_k]);",
                                         sel.w, bty.w
                                     )
                                 };
-                                let line = format!(
-                                    "{{ const long long {p} = {}; {write} }}",
-                                    strip_parens(&pos)
-                                );
+                                let line = if d.ty().s {
+                                    let min_d: i64 = -(sel.w as i64) - (sel.lo as i64);
+                                    let max_d: i64 = (bty.w as i64) - (sel.lo as i64);
+                                    let d_cmp = if d.ty().w > 64 {
+                                        self.to_sc(dv, d.ty())
+                                    } else {
+                                        format!("int64_t({})", strip_parens(&dv.code))
+                                    };
+                                    let d_i64 = if d.ty().w > 64 {
+                                        format!("{d_cmp}.to_int64()")
+                                    } else {
+                                        d_cmp.clone()
+                                    };
+                                    let pos_i = if sel.lo == 0 {
+                                        d_i64
+                                    } else {
+                                        format!("({d_i64} + {}LL)", sel.lo)
+                                    };
+                                    format!(
+                                        "if ({d_cmp} > {min_d}LL && {d_cmp} < {max_d}LL) {{ const long long {p} = {pos_i}; {write} }}"
+                                    )
+                                } else {
+                                    let limit = bty.w - sel.lo;
+                                    let d_cmp = if d.ty().w > 64 {
+                                        self.to_sc(dv, d.ty())
+                                    } else {
+                                        format!("uint64_t({})", strip_parens(&dv.code))
+                                    };
+                                    let d_u64 = if d.ty().w > 64 {
+                                        format!("{d_cmp}.to_uint64()")
+                                    } else {
+                                        d_cmp.clone()
+                                    };
+                                    let pos_u = if sel.lo == 0 {
+                                        format!("static_cast<long long>({d_u64})")
+                                    } else {
+                                        format!("static_cast<long long>({d_u64} + {}ULL)", sel.lo)
+                                    };
+                                    format!(
+                                        "if ({d_cmp} < {limit}ULL) {{ const long long {p} = {pos_u}; {write} }}"
+                                    )
+                                };
                                 self.guarded(out, &guard, &line, ind);
+                                env.depth -= 1;
                                 return;
                             };
                             if sel.w == 1 {
@@ -1988,7 +2067,7 @@ impl<'a> Em<'a> {
                 } else {
                     Rep::Sc
                 };
-                val(cname(name), rep)
+                val(local_cname(name, env), rep)
             }
             Expr::Unary { op, arg, .. } => {
                 let at = arg.ty();
@@ -2020,6 +2099,13 @@ impl<'a> Em<'a> {
                     UnOp::Neg => {
                         if big {
                             val(format!("{t}(-{})", a.code), Rep::Sc)
+                        } else if ty.s && (ty.w == 64 || (ty.w == 32 && matches!(a.rep, Rep::I32)))
+                        {
+                            // Avoid C++17 signed integer overflow UB on -INT64_MIN / -INT32_MIN.
+                            val(
+                                format!("{t}(0ULL - uint64_t({}))", strip_parens(&a.code)),
+                                Rep::Sc,
+                            )
                         } else {
                             val(format!("{t}(-{})", self.wide(&a, ty)), Rep::Sc)
                         }
@@ -2088,12 +2174,15 @@ impl<'a> Em<'a> {
                         let ut = sc_ty(Ty::unsigned(ty.w));
                         let (w, n) = (at.w, *count);
                         let piece = if w == 1 {
-                            "_r[_k] = bool(_x);".to_string()
+                            "svcc_tmp_r[svcc_tmp_k] = bool(svcc_tmp_x);".to_string()
                         } else {
-                            format!("_r.range(_k * {w} + {}, _k * {w}) = _x;", w - 1)
+                            format!(
+                                "svcc_tmp_r.range(svcc_tmp_k * {w} + {}, svcc_tmp_k * {w}) = svcc_tmp_x;",
+                                w - 1
+                            )
                         };
                         let fill = format!(
-                            "[&]() {{ const auto _x = {bits}; {ut} _r; for (int _k = 0; _k < {n}; ++_k) {piece} return _r; }}()"
+                            "[&]() {{ const auto svcc_tmp_x = {bits}; {ut} svcc_tmp_r; for (int svcc_tmp_k = 0; svcc_tmp_k < {n}; ++svcc_tmp_k) {piece} return svcc_tmp_r; }}()"
                         );
                         if ty.s {
                             val(format!("{t}({fill})"), Rep::Sc)
@@ -2133,7 +2222,7 @@ impl<'a> Em<'a> {
                     Some(d) => {
                         let dv = self.ex(d, env);
                         let pos = if *lo == 0 {
-                            dv.code
+                            dv.code.clone()
                         } else {
                             format!("({} + {})", dv.code, lo)
                         };
@@ -2146,7 +2235,8 @@ impl<'a> Em<'a> {
                             val(c, r)
                         } else {
                             // Bits selected outside the vector read x, which maps to 0:
-                            // shift the base instead of selecting a range.
+                            // shift the zero-extended base in width max(base.w, slice.w) and
+                            // check index bounds before adding `lo` to prevent wraparound/UB.
                             let ub = Ty::unsigned(bt.w);
                             let bu = if bt.s {
                                 format!("{}({b})", sc_ty(ub))
@@ -2154,29 +2244,97 @@ impl<'a> Em<'a> {
                                 b.clone()
                             };
                             let wb = bt.w;
-                            let (shr, shl, zero) = if wb > 64 {
-                                (
-                                    format!("{}({bu} >> int({pos}))", sc_ty(ub)),
-                                    format!("{}({bu} << int(-{pos}))", sc_ty(ub)),
-                                    format!("{}(0)", sc_ty(ub)),
-                                )
+                            let mw = wb.max(w);
+                            let um = Ty::unsigned(mw);
+                            let sh_w = (32 - (mw - 1).leading_zeros()).max(1);
+                            let bu_mw = if mw > 64 {
+                                if bt.w == mw {
+                                    bu.clone()
+                                } else {
+                                    format!("{}({bu})", sc_ty(um))
+                                }
                             } else {
-                                (
-                                    format!("uint64_t({bu}) >> {pos}"),
-                                    format!("uint64_t({bu}) << -{pos}"),
-                                    "uint64_t(0)".to_string(),
-                                )
+                                format!("uint64_t({bu})")
+                            };
+                            let zero = if mw > 64 {
+                                format!("{}(0)", sc_ty(um))
+                            } else {
+                                "uint64_t(0)".to_string()
                             };
                             let pick = if d.ty().s {
+                                let min_d: i64 = -(w as i64) - (*lo as i64);
+                                let max_d: i64 = (wb as i64) - (*lo as i64);
+                                let d_cmp = if d.ty().w > 64 {
+                                    self.to_sc(dv, d.ty())
+                                } else {
+                                    format!("int64_t({})", strip_parens(&dv.code))
+                                };
+                                let d_i64 = if d.ty().w > 64 {
+                                    format!("{d_cmp}.to_int64()")
+                                } else {
+                                    d_cmp.clone()
+                                };
+                                let pos_i = if *lo == 0 {
+                                    d_i64
+                                } else {
+                                    format!("({d_i64} + {}LL)", *lo)
+                                };
+                                let (shr, shl) = if mw > 64 {
+                                    (
+                                        format!(
+                                            "{}({bu_mw} >> int(sc_dt::sc_uint<{sh_w}>({pos_i})))",
+                                            sc_ty(um)
+                                        ),
+                                        format!(
+                                            "{}({bu_mw} << int(sc_dt::sc_uint<{sh_w}>(-{pos_i})))",
+                                            sc_ty(um)
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        format!("({bu_mw} >> {pos_i})"),
+                                        format!("({bu_mw} << (-{pos_i}))"),
+                                    )
+                                };
                                 format!(
-                                    "({pos} >= {wb} || {pos} <= -{wb} ? {zero} : {pos} >= 0 ? {shr} : {shl})"
+                                    "({d_cmp} > {min_d}LL && {d_cmp} < {max_d}LL ? ({pos_i} >= 0LL ? {shr} : {shl}) : {zero})"
                                 )
+                            } else if *lo >= wb {
+                                zero
                             } else {
-                                format!("({pos} < {wb} ? {shr} : {zero})")
+                                let limit = wb - *lo;
+                                let d_cmp = if d.ty().w > 64 {
+                                    self.to_sc(dv, d.ty())
+                                } else {
+                                    format!("uint64_t({})", strip_parens(&dv.code))
+                                };
+                                let d_u64 = if d.ty().w > 64 {
+                                    format!("{d_cmp}.to_uint64()")
+                                } else {
+                                    d_cmp.clone()
+                                };
+                                let pos_u = if *lo == 0 {
+                                    d_u64
+                                } else {
+                                    format!("({d_u64} + {}ULL)", *lo)
+                                };
+                                let shr = if mw > 64 {
+                                    format!(
+                                        "{}({bu_mw} >> int(sc_dt::sc_uint<{sh_w}>({pos_u})))",
+                                        sc_ty(um)
+                                    )
+                                } else {
+                                    format!("({bu_mw} >> {pos_u})")
+                                };
+                                format!("({d_cmp} < {limit}ULL ? {shr} : {zero})")
                             };
                             if w == 1 {
-                                val(format!("(({pick} & 1) != 0)"), Rep::Bool)
-                            } else if wb > 64 && w <= 64 {
+                                if mw > 64 {
+                                    val(format!("(({pick}.to_uint64() & 1ULL) != 0ULL)"), Rep::Bool)
+                                } else {
+                                    val(format!("(({pick} & 1ULL) != 0ULL)"), Rep::Bool)
+                                }
+                            } else if mw > 64 && w <= 64 {
                                 val(format!("{t}({pick}.to_uint64())"), Rep::Sc)
                             } else {
                                 val(format!("{t}({pick})"), Rep::Sc)
@@ -2358,6 +2516,20 @@ impl<'a> Em<'a> {
                         Rep::Sc,
                     );
                 }
+                if ty.s
+                    && ty.w == 32
+                    && matches!(a.rep, Rep::Bool | Rep::I32)
+                    && matches!(b.rep, Rep::Bool | Rep::I32)
+                {
+                    // Widen native 32-bit `int` operands to `int64_t` so `INT32_MIN / -1` and
+                    // `INT32_MIN % -1` cannot trigger C++17 signed overflow UB / x86_64 SIGFPE.
+                    let x64 = format!("int64_t({})", strip_parens(&a.code));
+                    let y64 = format!("int64_t({})", strip_parens(&b.code));
+                    return val(
+                        format!("{t}({y64} != 0LL ? {x64} {} {y64} : 0LL)", sym(op)),
+                        Rep::Sc,
+                    );
+                }
                 let zero = if ty.s { "0" } else { "0U" };
                 val(
                     format!("{t}({y} != 0 ? {x} {} {y} : {zero})", sym(op)),
@@ -2369,50 +2541,53 @@ impl<'a> Em<'a> {
                 let rhs_sc = self.to_sc(b, rt);
                 let et = sc_ty(rt);
                 let neg_one_case = if ty.s {
-                    format!(" if (_b == -1) return bool(_e[0]) ? {t}(-1) : {t}(1);")
+                    format!(" if (svcc_tmp_b == -1) return bool(svcc_tmp_e[0]) ? {t}(-1) : {t}(1);")
                 } else {
                     String::new()
                 };
                 let neg_exp_guard = if rt.s {
                     format!(
-                        " if (_e < 0) {{ if (_b == 1) return {t}(1);{neg_one_case} return {t}(0); }}"
+                        " if (svcc_tmp_e < 0) {{ if (svcc_tmp_b == 1) return {t}(1);{neg_one_case} return {t}(0); }}"
                     )
                 } else {
                     String::new()
                 };
                 let exp_init = if rt.w > 64 {
-                    format!("sc_dt::sc_biguint<{}> _exp(_e);", rt.w)
+                    format!("sc_dt::sc_biguint<{}> svcc_tmp_exp(svcc_tmp_e);", rt.w)
                 } else {
-                    "uint64_t _exp = _e.to_uint64();".to_string()
+                    "uint64_t svcc_tmp_exp = svcc_tmp_e.to_uint64();".to_string()
                 };
                 let exp_odd = if rt.w > 64 {
-                    "bool(_exp[0])"
+                    "bool(svcc_tmp_exp[0])"
                 } else {
-                    "(_exp & 1ULL) != 0ULL"
+                    "(svcc_tmp_exp & 1ULL) != 0ULL"
                 };
                 let exp_shr = if rt.w > 64 {
-                    format!("_exp = sc_dt::sc_biguint<{}>(_exp >> 1);", rt.w)
+                    format!(
+                        "svcc_tmp_exp = sc_dt::sc_biguint<{}>(svcc_tmp_exp >> 1);",
+                        rt.w
+                    )
                 } else {
-                    "_exp >>= 1;".to_string()
+                    "svcc_tmp_exp >>= 1;".to_string()
                 };
                 let body = if big {
                     let ut = sc_ty(Ty::unsigned(ty.w));
                     format!(
-                        "{ut} _acc(1); {ut} _base(_b); while (_exp != 0) {{ if ({exp_odd}) _acc = {ut}(_acc * _base); {exp_shr} if (_exp == 0) break; _base = {ut}(_base * _base); if (_base == 0) return {t}(0); }} return {t}(_acc);"
+                        "{ut} svcc_tmp_acc(1); {ut} svcc_tmp_base(svcc_tmp_b); while (svcc_tmp_exp != 0) {{ if ({exp_odd}) svcc_tmp_acc = {ut}(svcc_tmp_acc * svcc_tmp_base); {exp_shr} if (svcc_tmp_exp == 0) break; svcc_tmp_base = {ut}(svcc_tmp_base * svcc_tmp_base); if (svcc_tmp_base == 0) return {t}(0); }} return {t}(svcc_tmp_acc);"
                     )
                 } else if ty.w == 64 {
                     format!(
-                        "uint64_t _acc = 1ULL; uint64_t _base = _b.to_uint64(); while (_exp != 0) {{ if ({exp_odd}) _acc *= _base; {exp_shr} if (_exp == 0) break; _base *= _base; if (_base == 0ULL) return {t}(0); }} return {t}(_acc);"
+                        "uint64_t svcc_tmp_acc = 1ULL; uint64_t svcc_tmp_base = svcc_tmp_b.to_uint64(); while (svcc_tmp_exp != 0) {{ if ({exp_odd}) svcc_tmp_acc *= svcc_tmp_base; {exp_shr} if (svcc_tmp_exp == 0) break; svcc_tmp_base *= svcc_tmp_base; if (svcc_tmp_base == 0ULL) return {t}(0); }} return {t}(svcc_tmp_acc);"
                     )
                 } else {
                     let mask = lit64(mask64(ty.w), 64);
                     format!(
-                        "uint64_t _acc = 1ULL; uint64_t _base = _b.to_uint64() & {mask}; while (_exp != 0) {{ if ({exp_odd}) _acc = (_acc * _base) & {mask}; {exp_shr} if (_exp == 0) break; _base = (_base * _base) & {mask}; if (_base == 0ULL) return {t}(0); }} return {t}(_acc);"
+                        "uint64_t svcc_tmp_acc = 1ULL; uint64_t svcc_tmp_base = svcc_tmp_b.to_uint64() & {mask}; while (svcc_tmp_exp != 0) {{ if ({exp_odd}) svcc_tmp_acc = (svcc_tmp_acc * svcc_tmp_base) & {mask}; {exp_shr} if (svcc_tmp_exp == 0) break; svcc_tmp_base = (svcc_tmp_base * svcc_tmp_base) & {mask}; if (svcc_tmp_base == 0ULL) return {t}(0); }} return {t}(svcc_tmp_acc);"
                     )
                 };
                 val(
                     format!(
-                        "[&]() -> {t} {{ const {t} _b = {lhs_sc}; const {et} _e = {rhs_sc}; if (_e == 0) return {t}(1);{neg_exp_guard} if (_b == 0) return {t}(0); if (_b == 1) return {t}(1);{neg_one_case} {exp_init} {body} }}()"
+                        "[&]() -> {t} {{ const {t} svcc_tmp_b = {lhs_sc}; const {et} svcc_tmp_e = {rhs_sc}; if (svcc_tmp_e == 0) return {t}(1);{neg_exp_guard} if (svcc_tmp_b == 0) return {t}(0); if (svcc_tmp_b == 1) return {t}(1);{neg_one_case} {exp_init} {body} }}()"
                     ),
                     Rep::Sc,
                 )

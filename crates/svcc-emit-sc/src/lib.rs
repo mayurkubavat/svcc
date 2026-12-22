@@ -15,9 +15,8 @@ use std::process::{Command, Stdio};
 use svcc_ir::{
     BackendEmitter, BinKind, ClassDecl, ClockingDecl, CovergroupDecl, CrvArena, CrvBinaryOp,
     CrvExpr, CrvUnaryOp, DistWeightKind, DpiDecl, EnumDecl, ExprId, FieldDecl, InsideElem,
-    InterfaceDecl, IrModule, IrType, JoinKind, NettypeDecl, PackageFuncDecl, PhaseKind,
-    ScalarKind, SchedOp, StructDecl, SvaPropertyDecl, SvccError, TargetCapabilities, TlmPortKind,
-    UvmRole,
+    InterfaceDecl, IrModule, IrType, JoinKind, NettypeDecl, PackageFuncDecl, PhaseKind, ScalarKind,
+    SchedOp, StructDecl, SvaPropertyDecl, SvccError, TargetCapabilities, TlmPortKind, UvmRole,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -231,7 +230,7 @@ impl BackendEmitter for ScEmitter {
             emit_fc4sc_covergroup(&mut out, cg, None);
         }
         for prop in &module.properties {
-            emit_sc_sva_observer(&mut out, prop, self.force_bitmask_sva);
+            emit_sc_sva_observer(&mut out, prop, self.force_bitmask_sva)?;
         }
 
         Ok(out)
@@ -323,10 +322,16 @@ fn struct_total_bits(st: &StructDecl, all_structs: &[StructDecl]) -> u32 {
 fn field_is_four_state(ty: &IrType, all_structs: &[StructDecl]) -> bool {
     match &ty.kind {
         ScalarKind::LogicVector => true,
-        ScalarKind::StructRef(sname) => all_structs
-            .iter()
-            .find(|s| s.name == *sname)
-            .is_some_and(|s| s.fields.iter().any(|f| field_is_four_state(&f.ty, all_structs))),
+        ScalarKind::StructRef(sname) => {
+            all_structs
+                .iter()
+                .find(|s| s.name == *sname)
+                .is_some_and(|s| {
+                    s.fields
+                        .iter()
+                        .any(|f| field_is_four_state(&f.ty, all_structs))
+                })
+        }
         _ => ty.is_four_state,
     }
 }
@@ -391,7 +396,11 @@ fn emit_sc_struct(out: &mut String, st: &StructDecl, all_structs: &[StructDecl])
     if st.packed && total_bits > 0 {
         let _ = writeln!(out, "  {}() = default;", st.name);
         let _ = writeln!(out, "  {}(const {}&) = default;", st.name, st.name);
-        let _ = writeln!(out, "  {}& operator=(const {}&) = default;", st.name, st.name);
+        let _ = writeln!(
+            out,
+            "  {}& operator=(const {}&) = default;",
+            st.name, st.name
+        );
         // Full 4-state bit-exact MSB-first pack/unpack (`sc_dt::sc_lv<kBits>`), any width.
         let _ = writeln!(
             out,
@@ -1611,9 +1620,7 @@ fn sv_expr_to_cpp(raw: &str, fields: &[FieldDecl], enums: &[EnumDecl]) -> String
                 && (bytes[i].is_ascii_alphanumeric()
                     || bytes[i] == b'\''
                     || bytes[i] == b'_'
-                    || (bytes[i] == b'.'
-                        && i + 1 < bytes.len()
-                        && bytes[i + 1].is_ascii_digit()))
+                    || (bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()))
             {
                 i += 1;
             }
@@ -2280,17 +2287,26 @@ fn emit_svcc_randc_feistel_helper(out: &mut String) {
 }
 
 /// Emits a cycle-accurate SystemC SVA observer module:
-/// - `assert property` (or `force_bitmask_sva`): O(1) 64-bit `pending_window_` shift-mask.
-/// - `cover property` (`P3`): `std::array<uint32_t, max_d + 1> pending_age_` preserving exact
-///   IEEE 1800 §16.14.3 per-attempt cover multiplicity under overlapping antecedent bursts.
-fn emit_sc_sva_observer(out: &mut String, prop: &SvaPropertyDecl, force_bitmask_sva: bool) {
+/// - `assert property` with `max_delay <= 62` (or `force_bitmask_sva`): O(1) 64-bit `pending_window_` shift-mask.
+/// - `cover property` or `max_delay > 62` (unless `force_bitmask_sva` is forced, which fails closed):
+///   `std::array<uint32_t, max_d + 1> pending_age_` preserving exact temporal windows without clamping.
+fn emit_sc_sva_observer(
+    out: &mut String,
+    prop: &SvaPropertyDecl,
+    force_bitmask_sva: bool,
+) -> Result<(), SvccError> {
     let min_d = prop.min_delay;
-    let use_per_age = prop.is_cover && !force_bitmask_sva;
-    let max_d = if use_per_age {
-        prop.max_delay.max(min_d)
-    } else {
-        prop.max_delay.max(min_d).min(62)
-    };
+    let max_d = prop.max_delay.max(min_d);
+    if force_bitmask_sva && max_d > 62 {
+        return Err(SvccError::new(
+            "svcc-emit-sc",
+            format!(
+                "SVA property '{}' has max_delay={} > 62, which cannot fit in 64-bit bitmask mode",
+                prop.name, max_d
+            ),
+        ));
+    }
+    let use_per_age = (prop.is_cover || max_d > 62) && !force_bitmask_sva;
     let dis_tag = prop.disable_iff.as_deref().unwrap_or("-");
     let kind_tag = if prop.is_cover { "cover" } else { "assert" };
     let _ = writeln!(
@@ -2361,9 +2377,16 @@ fn emit_sc_sva_observer(out: &mut String, prop: &SvaPropertyDecl, force_bitmask_
         let _ = writeln!(out, "    if (pending_age_[{}U] != 0U) {{", max_d);
         let _ = writeln!(out, "      fail_count_ += pending_age_[{}U];", max_d);
         let _ = writeln!(out, "      pending_age_[{}U] = 0U;", max_d);
+        if !prop.is_cover {
+            let _ = writeln!(
+                out,
+                "      UVM_ERROR(\"svcc-ir_SVA\", \"SVA assertion '{}' violated\");",
+                prop.name
+            );
+        }
         out.push_str("    }\n");
         out.push_str("  }\n};\n\n");
-        return;
+        return Ok(());
     }
 
     // Bitmask `[min_d .. max_d]` satisfaction mask
@@ -2403,6 +2426,7 @@ fn emit_sc_sva_observer(out: &mut String, prop: &SvaPropertyDecl, force_bitmask_
     out.push_str("    }\n");
     let _ = writeln!(out, "    pending_window_ = shifted & 0x{:X}ULL;", keep_mask);
     out.push_str("  }\n};\n\n");
+    Ok(())
 }
 
 fn emit_sc_field_methods(out: &mut String, cls: &ClassDecl) {

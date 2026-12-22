@@ -69,10 +69,29 @@ pub fn build_smtlib2_crv_miter(
     rhs_enums: &[EnumDecl],
 ) -> Result<String, SvccError> {
     let mut vars: BTreeMap<String, (u32, bool)> = BTreeMap::new();
-    for f in lhs_cls.fields.iter().chain(rhs_cls.fields.iter()) {
+    let mut lhs_vars: BTreeMap<String, (u32, bool)> = BTreeMap::new();
+    for f in &lhs_cls.fields {
         if f.is_rand {
-            vars.entry(f.name.clone())
-                .or_insert((f.ty.width.max(1), f.ty.signed));
+            let ty = (f.ty.width.max(1), f.ty.signed);
+            lhs_vars.insert(f.name.clone(), ty);
+            vars.insert(f.name.clone(), ty);
+        }
+    }
+    for f in &rhs_cls.fields {
+        if f.is_rand {
+            let ty = (f.ty.width.max(1), f.ty.signed);
+            if let Some(&l_ty) = lhs_vars.get(&f.name) {
+                if l_ty != ty {
+                    return Err(SvccError::new(
+                        "svcc-equiv",
+                        format!(
+                            "CRV rand field '{}' type mismatch: LHS has width={} signed={} vs RHS width={} signed={}",
+                            f.name, l_ty.0, l_ty.1, ty.0, ty.1
+                        ),
+                    ));
+                }
+            }
+            vars.insert(f.name.clone(), ty);
         }
     }
 
@@ -201,16 +220,30 @@ fn encode_bv_expr(
             | CrvBinaryOp::Shr => {
                 let l = encode_bv_expr(*lhs, target_w, arena, vars)?;
                 let r = encode_bv_expr(*rhs, target_w, arena, vars)?;
+                let (_, lhs_signed) = infer_expr_width(*lhs, arena, vars);
+                let (_, expr_signed) = infer_expr_width(id, arena, vars);
                 let smt_op = match op {
                     CrvBinaryOp::Add => "bvadd",
                     CrvBinaryOp::Sub => "bvsub",
                     CrvBinaryOp::Mul => "bvmul",
-                    CrvBinaryOp::Rem => "bvurem",
+                    CrvBinaryOp::Rem => {
+                        if expr_signed {
+                            "bvsrem"
+                        } else {
+                            "bvurem"
+                        }
+                    }
                     CrvBinaryOp::BitAnd => "bvand",
                     CrvBinaryOp::BitOr => "bvor",
                     CrvBinaryOp::BitXor => "bvxor",
                     CrvBinaryOp::Shl => "bvshl",
-                    CrvBinaryOp::Shr => "bvlshr",
+                    CrvBinaryOp::Shr => {
+                        if lhs_signed {
+                            "bvashr"
+                        } else {
+                            "bvlshr"
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 Ok(format!("({smt_op} {l} {r})"))
@@ -685,7 +718,11 @@ pub fn prove_sva_pair_equivalence(
         });
     }
 
-    let max_d = lhs.max_delay.max(rhs.max_delay).max(1);
+    let max_d = lhs
+        .max_delay
+        .max(lhs.min_delay)
+        .max(rhs.max_delay.max(rhs.min_delay))
+        .max(1);
     let k = max_d + extra_cycles.max(4);
     let mut smt = String::new();
     smt.push_str("(set-logic QF_BV)\n");

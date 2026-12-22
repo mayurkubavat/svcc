@@ -6,7 +6,7 @@ generated header with C++17 and SystemC evaluation rules, treats undefined behav
 failure, and proves the result equal to the SystemVerilog source with Z3. A second command
 simulates the generated SystemC against Verilator.
 
-**Status: 0.2.0.** The RTL path is the part that has been checked on real
+**Status: 0.3.2.** The RTL path is the part that has been checked on real
 designs. Read [What a result means](#what-a-result-means) and
 [Known limits](#known-limits) before relying on it.
 
@@ -77,8 +77,10 @@ The accepted subset and the mapping to SystemC are in [`docs/rtl_subset.md`](doc
 
 - Two-state model: X and Z read as 0, in the conversion and in the proof.
 - The proof handles one clock, and sees an asynchronous reset at the clock step.
-- The proof does not model SystemC delta-cycle scheduling. A hand-written header with a
-  process on an internal copy of a clock can pass it; `rtl-cosim` is the check for that.
+- The proof does not model multi-process SystemC delta-cycle scheduling or multi-clock races
+  (though `hdl_lift` rejects combinational methods with incomplete live-in sensitivity lists
+  or prior-delta self-reads). A hand-written header with a process on an internal copy of a
+  clock can still pass the proof; `rtl-cosim` is the check for scheduling.
 - `svlang` gives the meaning of SystemVerilog to the converter and to both sides of the
   proof, so a front-end defect can be invisible to the proof.
 - `initial` blocks and system tasks such as `$display` are dropped with a note.

@@ -3,6 +3,8 @@
 #include <typeinfo>
 #include <type_traits>
 using namespace sc_dt;
+static_assert(sizeof(int) == 4 && sizeof(long long) == 8 && (-2LL >> 1) == -1LL,
+              "svcc requires LP64 two's-complement arithmetic >>");
 #define SHOW(e) std::cout << #e << " = " << (e) << "\n"
 template<class T> const char* cls(const T&) {
   if (std::is_same<T, sc_unsigned>::value) return "sc_unsigned";
